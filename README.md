@@ -1,6 +1,6 @@
 # radarr-health-agent
 
-A small service that watches a Radarr instance (SABnzbd + Trakt lists), fixes the routine
+A small service that watches one or more Radarr instances (SABnzbd + Trakt lists), fixes the routine
 breakages itself, and hands anything unusual to an LLM (via OpenCode Go) for a diagnosis that
 lands in your notifications. It's the movie counterpart of sonarr-health-agent and works the same
 way. It runs as a Docker container, deployed by GitHub Actions from a self-hosted runner.
@@ -79,7 +79,9 @@ and nothing in Radarr needs configuring.
     at start);
   - Discord rejects a post, for example over a `RADARR_PUBLIC_URL` without `https://`. The alert gives
     Discord's reason.
-- **Its state** lives in `announce.json` beside `state.json`.
+- **Its state** lives in `announce.json` beside `state.json` (with `announce-<slug>.json` for each
+  additional instance in `RADARR_INSTANCES`). When an instance includes the optional `announce_tag`
+  field (e.g. `4K`), its `#announce` embed headers are prefixed with `[4K]`.
 
 To set it up:
 1. Create a webhook in the channel (Channel settings → Integrations → Webhooks).
@@ -161,7 +163,8 @@ required value is missing. Every setting is also documented in `.env.example`.
 
 | Secret | Required | Expected value |
 |---|---|---|
-| `RADARR_API_KEY` | **yes** | Radarr's API key: Radarr → Settings → General → Security → API Key. A 32-character hex string, e.g. `0123456789abcdef0123456789abcdef`. |
+| `RADARR_INSTANCES` | **yes** (or legacy vars) | One or more instances, one per line or `;`-separated: `Name \| url \| api_key [\| public_url] [\| announce_tag]`. Example: `Main Movies \| http://radarr:7878 \| 0123456789abcdef0123456789abcdef \| https://movies.example.invalid; 4K \| http://radarr-4k:7879 \| 0123456789abcdef0123456789abcdef \| \| 4K`. Takes precedence over `RADARR_URL` / `RADARR_API_KEY` unless unset or `REPLACE_ME` / `UNSET`. |
+| `RADARR_API_KEY` | legacy | Radarr's API key: Radarr → Settings → General → Security → API Key. A 32-character hex string, e.g. `0123456789abcdef0123456789abcdef`. Required only when `RADARR_INSTANCES` is not configured. |
 | `NOTIFY_URLS` | recommended | One or more [Apprise](https://github.com/caronc/apprise/wiki) URLs, comma separated, e.g. `discord://<webhook_id>/<webhook_token>`, `ntfy://ntfy.sh/<topic>`, `pover://<user_key>@<app_token>`. Without it, findings only go to the agent's log. |
 | `OPENCODE_API_KEY` | optional | An [OpenCode](https://opencode.ai/console) API key on the Go plan. Enables LLM diagnosis; leave unset to run rules only. |
 | `ANNOUNCE_WEBHOOK_URL` | optional | A Discord webhook (`https://discord.com/api/webhooks/<id>/<token>`) for [#announce posts](#announce-posts). Unset: no posts. |
@@ -171,8 +174,8 @@ required value is missing. Every setting is also documented in `.env.example`.
 | Variable | Required | Expected value |
 |---|---|---|
 | `AGENT_HOST` | **yes** | IP or hostname of the agent LXC. `provision.sh` sets it; the deploy job is skipped until it exists. |
-| `RADARR_URL` | **yes** | Radarr's base URL as reachable **from the agent LXC**, e.g. `http://192.168.1.10:7878`. |
-| `RADARR_PUBLIC_URL` | optional | URL you open in a browser, used for links in notifications. Defaults to `RADARR_URL`. |
+| `RADARR_URL` | legacy | Radarr's base URL as reachable **from the agent LXC**, e.g. `http://192.168.1.10:7878`. Required only when `RADARR_INSTANCES` is not configured. |
+| `RADARR_PUBLIC_URL` | optional | URL you open in a browser, used for links in notifications (single-instance fallback). Defaults to `RADARR_URL`. |
 | `DRY_RUN` | optional | `true` (default) logs what it would do; set `false` once you trust it. |
 | `LLM_ACTIONS` | optional | `false` (default). `true` lets the model remove/blocklist queue items, import files and run safe commands. |
 | `INTERVAL_MINUTES`, `STALL_MINUTES`, `MASS_STALL_THRESHOLD`, `HEALTH_IGNORE`, `LIST_LANGUAGES`, `OPENCODE_MODEL`, `OPENCODE_BASE_URL` | optional | Overrides; see `.env.example` for defaults. |
@@ -188,8 +191,9 @@ docker logs -f radarr-agent                                   # live log, on the
 docker exec radarr-agent cat /opt/radarr-agent/app/REVISION   # deployed commit
 ```
 
-State (stall timers, cooldowns, notification dedupe) is `/var/lib/radarr-agent/state.json` in the
-`radarr-agent-data` volume; deleting it just restarts the timers.
+State (stall timers, cooldowns, notification dedupe) is `/var/lib/radarr-agent/state.json`
+(with `state-<slug>.json` alongside it for each additional instance in `RADARR_INSTANCES`);
+deleting a state file just restarts its timers.
 
 Uptime Kuma: nothing to set up here. The Proxmox janitor's monitor sync gives every agent container
 a "Docker Container" monitor within one sync of its first deploy, with the same settings as the
@@ -205,6 +209,9 @@ Optional. When `AGENT_BUS_TOKEN` is set, the agent serves its tools at `http://<
 (Streamable HTTP MCP, bearer token) so an assistant you chat with, for example
 [Hermes Agent](https://hermes-agent.nousresearch.com) on Discord, can answer questions with live
 data: `agent_status`, `agent_last_diagnosis`, `agent_run_check` and the agent's domain tools.
+When multiple instances are configured via `RADARR_INSTANCES`, every domain tool accepts an optional
+`instance` parameter (matching an instance slug, defaulting to the first instance), and
+`agent_status` / `agent_last_diagnosis` also include a per-instance `instances` map.
 
 **Actions always need your approval.** MCP clients generally run any tool their model picks, so
 destructive tools never run unapproved. `APPROVAL_MODE` picks who asks you:

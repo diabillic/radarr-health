@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import logging
 import os
 import threading
 from datetime import datetime, timezone
+from typing import Any, Callable
 
 import requests
 
 from . import announce, health
 from .bus import Approvals, BusTool, Runtime, serve_mcp
-from .config import Config
-from .escalate import _build_tools, escalate
+from .config import Config, RadarrInstance
+from .escalate import Tool, _build_tools, escalate
 from .findings import Finding
 from .importlists import HEALTH_SOURCE, check_import_lists
 from .languages import check_list_languages
@@ -51,67 +53,297 @@ def health_findings(health: list[dict], cfg: Config) -> list[Finding]:
 ACTION_TOOLS = {"remove_queue_item", "import_files", "run_command"}
 
 
-def bus_tools(cfg: Config, runtime: Runtime) -> list[BusTool]:
+class _TaggedWebhook:
+    """Wrap an announce webhook to prefix embed author names with '[tag] '."""
+
+    def __init__(self, webhook: Any, tag: str):
+        self.webhook = webhook
+        self.tag = tag.strip()
+
+    @property
+    def url(self) -> str:
+        return self.webhook.url
+
+    @property
+    def problem(self) -> str:
+        return self.webhook.problem
+
+    def _tag_payload(self, payload: dict) -> dict:
+        out = dict(payload)
+        embeds = out.get("embeds")
+        if not isinstance(embeds, list) or not self.tag:
+            return out
+        prefix = f"[{self.tag}] "
+        tagged_embeds = []
+        for embed in embeds:
+            e = dict(embed)
+            author = e.get("author")
+            if isinstance(author, dict):
+                name = author.get("name")
+                if isinstance(name, str) and name and not name.startswith(prefix):
+                    e["author"] = {**author, "name": f"{prefix}{name}"}
+            tagged_embeds.append(e)
+        out["embeds"] = tagged_embeds
+        return out
+
+    def post(self, payload: dict) -> str:
+        return self.webhook.post(self._tag_payload(payload))
+
+    def edit(self, message_id: str, payload: dict) -> None:
+        return self.webhook.edit(message_id, self._tag_payload(payload))
+
+
+class _MultiAnnouncer:
+    """Run multiple Announcer instances under one #announce schedule with per-instance isolation."""
+
+    def __init__(self, announcers: list[announce.Announcer]):
+        self.announcers = list(announcers)
+        self._beat: Callable[[], None] = lambda: None
+
+    @property
+    def name(self) -> str:
+        return self.announcers[0].name if self.announcers else announce.BOT_NAME
+
+    @property
+    def beat(self) -> Callable[[], None]:
+        return self._beat
+
+    @beat.setter
+    def beat(self, fn: Callable[[], None]) -> None:
+        self._beat = fn
+        for announcer in self.announcers:
+            announcer.beat = fn
+
+    def _run_each(self, method: str, now: float | None) -> int:
+        total = 0
+        for idx, announcer in enumerate(self.announcers):
+            try:
+                total += int(getattr(announcer, method)(now) or 0)
+            except Exception as exc:
+                log.warning("announce[%d] %s failed (%s)", idx, method, type(exc).__name__)
+        return total
+
+    def poll(self, now: float | None = None) -> int:
+        return self._run_each("poll", now)
+
+    def check_library(self, now: float | None = None) -> int:
+        return self._run_each("check_library", now)
+
+
+def _wrap_multi_tool(
+    template: Tool,
+    tools_by_slug: dict[str, dict[str, Tool]],
+    slugs: list[str],
+    default_slug: str,
+) -> BusTool:
+    sch = copy.deepcopy(template.parameters)
+    props = dict(sch.get("properties") or {})
+    props["instance"] = {
+        "type": "string",
+        "enum": list(slugs),
+        "description": f"Radarr instance to query (default: {default_slug}).",
+    }
+    sch["properties"] = props
+    tool_name = template.name
+    valid_list = ", ".join(slugs)
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        inst = kwargs.pop("instance", None)
+        target_slug = default_slug if inst is None else inst
+        if not isinstance(target_slug, str) or target_slug not in tools_by_slug:
+            return f"Error: unknown instance {target_slug!r} (valid: {valid_list})"
+        return tools_by_slug[target_slug][tool_name].fn(*args, **kwargs)
+
+    return BusTool(tool_name, template.description, sch, wrapped, read_only=tool_name not in ACTION_TOOLS)
+
+
+def bus_tools(cfg: Config, runtime: Runtime, clients: dict[str, Any] | None = None) -> list[BusTool]:
     """Everything the Discord bot may call. Actions are always offered here because the bot asks the
     operator to approve each one; LLM_ACTIONS only governs the agent's own unattended diagnosis."""
-    domain = _build_tools(Radarr(cfg.radarr_url, cfg.radarr_api_key), dataclasses.replace(cfg, llm_actions=True))
+    client_map = clients or {}
+
+    def client_for(inst: RadarrInstance) -> Any:
+        return client_map[inst.slug] if inst.slug in client_map else Radarr(inst.url, inst.api_key)
+
+    if len(cfg.instances) <= 1:
+        client = client_for(cfg.instances[0]) if cfg.instances else Radarr(cfg.radarr_url, cfg.radarr_api_key)
+        domain = _build_tools(client, dataclasses.replace(cfg, llm_actions=True))
+        return runtime.common_tools(check_is_destructive=not cfg.dry_run) + [
+            BusTool(t.name, t.description, t.parameters, t.fn, read_only=t.name not in ACTION_TOOLS) for t in domain
+        ]
+
+    slugs = [inst.slug for inst in cfg.instances]
+    default_slug = slugs[0]
+    tools_by_slug: dict[str, dict[str, Tool]] = {}
+    template_tools: list[Tool] = []
+    for idx, inst in enumerate(cfg.instances):
+        inst_cfg = dataclasses.replace(
+            cfg,
+            radarr_url=inst.url,
+            radarr_api_key=inst.api_key,
+            radarr_public_url=inst.public_url,
+            llm_actions=True,
+        )
+        built = _build_tools(client_for(inst), inst_cfg)
+        if idx == 0:
+            template_tools = built
+        tools_by_slug[inst.slug] = {t.name: t for t in built}
+
     return runtime.common_tools(check_is_destructive=not cfg.dry_run) + [
-        BusTool(t.name, t.description, t.parameters, t.fn, read_only=t.name not in ACTION_TOOLS) for t in domain
+        _wrap_multi_tool(t, tools_by_slug, slugs, default_slug) for t in template_tools
     ]
 
 
-def run_cycle(cfg: Config, radarr: Radarr, state: State, notifier: Notifier, runtime: Runtime | None = None,
-              report=lambda msg: None) -> list[Finding]:
+def run_cycle(
+    cfg: Config,
+    radarr: Radarr,
+    state: State,
+    notifier: Notifier,
+    runtime: Runtime | None = None,
+    report=lambda msg: None,
+    instance: RadarrInstance | None = None,
+) -> list[Finding]:
     now = datetime.now(timezone.utc)
+    url = instance.url if instance else cfg.radarr_url
+    inst_name = instance.name if instance else ""
+    inst_slug = instance.slug if instance else None
+    record_instance = inst_slug if len(cfg.instances) > 1 else None
+    inst_cfg = (
+        dataclasses.replace(
+            cfg,
+            radarr_url=instance.url,
+            radarr_api_key=instance.api_key,
+            radarr_public_url=instance.public_url,
+        )
+        if instance
+        else cfg
+    )
     try:
         radarr.status()
-        health = radarr.health()
+        health_items = radarr.health()
     except (requests.RequestException, RadarrError) as exc:
-        down = [Finding("radarr:down", f"Radarr is unreachable at {cfg.radarr_url}: {exc}", "error")]
+        down = [Finding("radarr:down", f"{inst_name or 'Radarr'} is unreachable at {url}: {exc}", "error")]
         notifier.send(down)
         state.save()
         if runtime:
-            runtime.record(down, None)
+            runtime.record(down, None, instance=record_instance)
         return []
 
-    findings = health_findings(health, cfg)
+    findings = health_findings(health_items, inst_cfg)
     for name, check in (("import lists", check_import_lists), ("queue", check_queue)):
         try:
-            findings += check(radarr, state, cfg, health, now)
+            findings += check(radarr, state, inst_cfg, health_items, now)
         except (requests.RequestException, RadarrError) as exc:
             log.exception("%s check failed", name)
             findings.append(Finding(f"check:{name}", f"The {name} check failed: {exc}", "error"))
     try:
-        findings += check_list_languages(radarr, state, cfg, now, report)
+        findings += check_list_languages(radarr, state, inst_cfg, now, report)
     except (requests.RequestException, RadarrError) as exc:
         log.exception("list language check failed")
         findings.append(Finding("check:list languages", f"The list language check failed: {exc}", "error"))
 
     try:
-        diagnosis = escalate(radarr, state, cfg, findings)
+        diagnosis = (
+            escalate(radarr, state, inst_cfg, findings, instance_name=inst_name)
+            if inst_name
+            else escalate(radarr, state, inst_cfg, findings)
+        )
     except Exception:  # escalation is best-effort; never lose the notification over it
         log.exception("Escalation failed")
         diagnosis = None
     notifier.send(findings, diagnosis)
     state.save()
     if runtime:
-        runtime.record(findings, diagnosis)
+        runtime.record(findings, diagnosis, instance=record_instance)
     return findings
 
 
-def make_announcer(cfg: Config, client) -> announce.Announcer:
+@dataclasses.dataclass
+class InstanceRunner:
+    """Per-instance runtime dependencies for check cycles."""
+
+    instance: RadarrInstance
+    index: int
+    radarr: Any
+    state: State
+    notifier: Notifier
+
+
+def build_runners(cfg: Config, client_factory: Callable[[str, str], Any] | None = None) -> list[InstanceRunner]:
+    """Build per-instance Radarr client, State, and Notifier runners."""
+    factory = client_factory or Radarr
+    multi = len(cfg.instances) > 1
+    runners: list[InstanceRunner] = []
+    for idx, inst in enumerate(cfg.instances):
+        radarr = factory(inst.url, inst.api_key)
+        state = State(cfg.instance_state_path(inst.slug, idx))
+        if multi:
+            author = "Radarr agent" if inst.name.lower() == "radarr" else f"Radarr agent ({inst.name})"
+            agent_id = "radarr" if idx == 0 else f"radarr-{inst.slug}"
+        else:
+            author = "Radarr agent"
+            agent_id = "radarr"
+        notifier = Notifier(
+            cfg.notify_urls,
+            cfg.renotify_hours,
+            state,
+            cfg.dry_run,
+            cfg.bot_alert_url,
+            cfg.bus_token,
+            author=author,
+            agent_id=agent_id,
+        )
+        runners.append(InstanceRunner(instance=inst, index=idx, radarr=radarr, state=state, notifier=notifier))
+    return runners
+
+
+def run_all_cycles(
+    cfg: Config,
+    runners: list[InstanceRunner],
+    runtime: Runtime | None = None,
+    report=lambda msg: None,
+) -> list[Finding]:
+    """Run check cycles sequentially across all configured instances with per-instance isolation."""
+    all_findings: list[Finding] = []
+    for runner in runners:
+        try:
+            all_findings.extend(
+                run_cycle(cfg, runner.radarr, runner.state, runner.notifier, runtime, report=report, instance=runner.instance)
+            )
+        except Exception:
+            log.exception("Cycle crashed for instance %s", runner.instance.slug)
+    return all_findings
+
+
+def make_announcer(
+    cfg: Config, client: Any, instance: RadarrInstance | None = None, index: int = 0
+) -> announce.Announcer:
     """The #announce poster: its own state file beside state.json, alerts through NOTIFY_URLS."""
     name = cfg.announce_name or announce.BOT_NAME
     source = announce.default_name(AGENT_NAME)  # alerts say which agent they're from
     outbox = Outbox(cfg.notify_urls)
+    webhook: Any = announce.Webhook(cfg.announce_webhook_url)
+    if instance is None:
+        author = f"{source} #announce"
+        path = os.path.join(os.path.dirname(cfg.state_path) or ".", "announce.json")
+        public = cfg.radarr_public_url.rstrip("/")  # links only to what a browser can open
+    else:
+        author = (
+            f"{source} #announce"
+            if index == 0 and instance.name.lower() == "radarr"
+            else f"{source} ({instance.name}) #announce"
+        )
+        path = cfg.instance_announce_path(instance.slug, index)
+        public = instance.public_url.rstrip("/")  # links only to what a browser can open
+        if instance.announce_tag.strip():
+            webhook = _TaggedWebhook(webhook, instance.announce_tag)
 
     def alert(level: str, text: str) -> None:
-        outbox.send(Message(title=text, level=level, author=f"{source} #announce"))
+        outbox.send(Message(title=text, level=level, author=author))
 
-    path = os.path.join(os.path.dirname(cfg.state_path) or ".", "announce.json")
-    public = cfg.radarr_public_url.rstrip("/")  # links only to what a browser can open
-    return announce.Announcer(client, "radarr", announce.Webhook(cfg.announce_webhook_url), path, name,
-                              AVATAR, public, cfg.announce_max_age_hours, alert, icon=AVATAR)
+    return announce.Announcer(
+        client, "radarr", webhook, path, name, AVATAR, public, cfg.announce_max_age_hours, alert, icon=AVATAR
+    )
 
 
 def main() -> None:
@@ -121,9 +353,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config.from_env()
-    radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
-    state = State(cfg.state_path)
-    notifier = Notifier(cfg.notify_urls, cfg.renotify_hours, state, cfg.dry_run, cfg.bot_alert_url, cfg.bus_token)
+    runners = build_runners(cfg)
     runtime = Runtime("radarr", revision=_revision())
     approvals = Approvals("radarr", cfg.approval_urls, mode=cfg.approval_mode)
     reporter = Outbox(cfg.notify_urls).send  # one-off notices (the first list-language removal)
@@ -132,16 +362,20 @@ def main() -> None:
         serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, bus_tools(cfg, runtime), "radarr-agent", approvals)
         health.endpoint("agent bus", f"http://127.0.0.1:{cfg.bus_port}/health")
     if cfg.announce_webhook_url and not args.once:
-        # Its own client: the main loop's session isn't shared across threads.
-        announcer = make_announcer(cfg, Radarr(cfg.radarr_url, cfg.radarr_api_key))
+        # Each announcer gets its own client: the main loop's sessions aren't shared across threads.
+        announcers = [
+            make_announcer(cfg, Radarr(inst.url, inst.api_key), inst, i) for i, inst in enumerate(cfg.instances)
+        ]
+        announcer: Any = _MultiAnnouncer(announcers) if len(announcers) > 1 else announcers[0]
         library_every = max(1, cfg.interval_minutes * 60 // cfg.announce_seconds)
         threading.Thread(target=announce.run, args=(announcer, cfg.announce_seconds, library_every),
                          name="announce", daemon=True).start()
         log.info("Posting to #announce as %s every %ss", announcer.name, cfg.announce_seconds)
+    inst_summary = ", ".join(f"{inst.slug}={inst.url}" for inst in cfg.instances)
     log.info(
-        "Starting: radarr=%s dry_run=%s escalation=%s llm_actions=%s bus=%s approvals=%s/%s bot_alerts=%s interval=%smin "
+        "Starting: %d instance(s) [%s] dry_run=%s escalation=%s llm_actions=%s bus=%s approvals=%s/%s bot_alerts=%s interval=%smin "
         "list_languages=%s",
-        cfg.radarr_url, cfg.dry_run, cfg.escalation_enabled, cfg.llm_actions,
+        len(cfg.instances), inst_summary, cfg.dry_run, cfg.escalation_enabled, cfg.llm_actions,
         bool(cfg.bus_token), approvals.enabled, approvals.mode, bool(cfg.bot_alert_url), cfg.interval_minutes,
         ",".join(cfg.list_languages) or "off",
     )
@@ -149,7 +383,7 @@ def main() -> None:
     while True:
         health.beat("checks", cfg.interval_minutes * 60 + CYCLE_GRACE)
         try:
-            findings = run_cycle(cfg, radarr, state, notifier, runtime, report=reporter)
+            findings = run_all_cycles(cfg, runners, runtime, report=reporter)
             log.info("Cycle done: %d finding(s)", len(findings))
         except Exception:  # keep the daemon alive; next cycle may succeed
             log.exception("Cycle crashed")

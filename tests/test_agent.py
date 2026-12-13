@@ -894,3 +894,665 @@ def test_deploy_workflows_render_announce(path):
         sync = wf.split("sync-public:", 1)[1]
         assert "ANNOUNCE_WEBHOOK_URL" in re.search(r"CANARY_VARS: (.*)", sync).group(1).split()
         assert "ANNOUNCE_WEBHOOK_URL: ${{ secrets.ANNOUNCE_WEBHOOK_URL }}" in sync
+
+
+# --- multi-instance config, notifier, escalate ---
+
+def test_config_parses_multi_instance_env(tmp_path, monkeypatch):
+    from radarr_agent.config import RadarrInstance
+
+    monkeypatch.delenv("RADARR_URL", raising=False)
+    monkeypatch.delenv("RADARR_API_KEY", raising=False)
+    monkeypatch.delenv("RADARR_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setenv(
+        "RADARR_INSTANCES",
+        "Radarr | http://radarr:7878/ | key-main | https://radarr.example.invalid/\n"
+        "Radarr 4K | http://radarr4k:7878 | key-4k | | 4K ; "
+        "Anime | https://anime.example.invalid:7878/ | key-anime",
+    )
+
+    c = Config.from_env()
+    assert len(c.instances) == 3
+    assert isinstance(c.instances[0], RadarrInstance)
+
+    i0, i1, i2 = c.instances
+    assert (i0.name, i0.slug, i0.url, i0.public_url, i0.announce_tag) == (
+        "Radarr", "radarr", "http://radarr:7878", "https://radarr.example.invalid", ""
+    )
+    assert i0.link_base == "https://radarr.example.invalid"
+
+    assert (i1.name, i1.slug, i1.url, i1.public_url, i1.announce_tag) == (
+        "Radarr 4K", "radarr-4k", "http://radarr4k:7878", "", "4K"
+    )
+    assert i1.link_base == "http://radarr4k:7878"
+
+    assert (i2.name, i2.slug, i2.url, i2.public_url, i2.announce_tag) == (
+        "Anime", "anime", "https://anime.example.invalid:7878", "", ""
+    )
+
+    assert "key-main" not in repr(i0)
+    assert "key-4k" not in repr(i1)
+    assert (c.radarr_url, c.radarr_api_key, c.radarr_public_url) == (
+        "http://radarr:7878", "key-main", "https://radarr.example.invalid"
+    )
+
+    assert c.instance_state_path(i0.slug, 0) == str(tmp_path / "state.json")
+    assert c.instance_state_path(i1.slug, 1) == str(tmp_path / "state-radarr-4k.json")
+    assert c.instance_announce_path(i0.slug, 0) == str(tmp_path / "announce.json")
+    assert c.instance_announce_path(i1.slug, 1) == str(tmp_path / "announce-radarr-4k.json")
+
+
+def test_config_instances_placeholder_falls_back_to_legacy(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setenv("RADARR_URL", "http://legacy:7878/")
+    monkeypatch.setenv("RADARR_API_KEY", "legacy-key")
+    monkeypatch.setenv("RADARR_PUBLIC_URL", "https://legacy.example.invalid/")
+
+    for placeholder in ("REPLACE_ME", "UNSET", "  ; \n "):
+        monkeypatch.setenv("RADARR_INSTANCES", placeholder)
+        c = Config.from_env()
+        assert len(c.instances) == 1
+        inst = c.instances[0]
+        assert (inst.name, inst.slug, inst.url, inst.api_key, inst.public_url) == (
+            "Radarr", "radarr", "http://legacy:7878", "legacy-key", "https://legacy.example.invalid"
+        )
+
+    monkeypatch.delenv("RADARR_URL", raising=False)
+    monkeypatch.delenv("RADARR_API_KEY", raising=False)
+    monkeypatch.setenv("RADARR_INSTANCES", "REPLACE_ME")
+    with pytest.raises(SystemExit) as exc:
+        Config.from_env()
+    assert "RADARR_INSTANCES" in str(exc.value)
+
+
+def test_config_instances_validation_never_leaks_api_key():
+    from radarr_agent.config import parse_instances
+
+    secret = "super-secret-key-99999"
+    bad_configs = [
+        f"Radarr | http://radarr:7878",
+        f"Radarr | http://radarr:7878 | {secret} | https://pub.example.invalid | 4K | extra",
+        f" | http://radarr:7878 | {secret}",
+        f"Radarr | ftp://radarr:7878 | {secret}",
+        f"Radarr | http://radarr:7878 | ",
+        f"Radarr | http://radarr:7878 | {secret} | not-a-url",
+        f"!!! | http://radarr:7878 | {secret}",
+        f"Radarr 4K | http://a:7878 | {secret}\nRadarr-4K | http://b:7878 | {secret}-2",
+    ]
+    for raw in bad_configs:
+        with pytest.raises(SystemExit) as exc:
+            parse_instances(raw)
+        msg = str(exc.value)
+        assert secret not in msg
+        assert raw not in msg
+
+
+def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
+    from radarr_agent import notify
+    from radarr_agent.findings import Finding
+
+    st = State(str(tmp_path / "s.json"))
+    n = notify.Notifier(
+        [],
+        12,
+        st,
+        bot_url="http://bot:8766/alert",
+        bot_token="tok",
+        author="Radarr 4K agent",
+        agent_id="radarr-4k",
+    )
+    pushed = []
+    monkeypatch.setattr(notify, "push_alert", lambda url, tok, agent, title, body, fresh, diag: pushed.append((agent, title, body, diag)) or True)
+    digested = []
+    real_digest = notify.digest
+    def spy_digest(author, *args, **kwargs):
+        digested.append(author)
+        return real_digest(author, *args, **kwargs)
+    monkeypatch.setattr(notify, "digest", spy_digest)
+
+    n.send([Finding("k", "broken", "error")], diagnosis="diag")
+    assert digested == ["Radarr 4K agent"]
+    assert len(pushed) == 1 and pushed[0][0] == "radarr-4k"
+
+
+def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
+    from radarr_agent import escalate as esc
+    from radarr_agent.findings import Finding
+
+    c = cfg(tmp_path, opencode_api_key="k")
+    pending = [Finding("k", "x", escalate=True)]
+    seen = []
+    monkeypatch.setattr(esc, "OpenCodeGo", lambda cfg_: None)
+    monkeypatch.setattr(esc, "run_agent", lambda client, tools, problems: seen.append(problems) or "ok")
+
+    st1 = State(str(tmp_path / "s1.json"))
+    assert esc.escalate(object(), st1, c, pending, instance_name="Radarr 4K") == "ok"
+    assert seen[-1].startswith("Instance: Radarr 4K\n")
+
+    st2 = State(str(tmp_path / "s2.json"))
+    assert esc.escalate(object(), st2, c, pending, instance_name="   ") == "ok"
+    assert not seen[-1].startswith("Instance:")
+
+    st3 = State(str(tmp_path / "s3.json"))
+    assert esc.escalate(object(), st3, c, pending) == "ok"
+    assert not seen[-1].startswith("Instance:")
+
+
+# --- multi-instance runtime, #announce tagging, and MCP routing ---
+
+def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
+    from radarr_agent.__main__ import _TaggedWebhook
+
+    calls = []
+
+    class FakeWebhook:
+        url = HOOK
+        problem = ""
+
+        def post(self, payload):
+            calls.append(("post", None, payload))
+            return "msg-42"
+
+        def edit(self, message_id, payload):
+            calls.append(("edit", message_id, payload))
+
+    wh = _TaggedWebhook(FakeWebhook(), "  4K  ")
+    assert wh.url == HOOK and wh.problem == "" and wh.tag == "4K"
+
+    payload = {
+        "username": "Release Bot",
+        "embeds": [
+            {"author": {"name": "Grabbed", "icon_url": "https://example.invalid/icon.png"}, "title": "Movie"},
+            {"author": {"name": ""}, "title": "Blank author"},
+            {"title": "No author"},
+        ],
+    }
+    orig_snapshot = copy.deepcopy(payload)
+
+    msg_id = wh.post(payload)
+    assert msg_id == "msg-42"
+    assert payload == orig_snapshot  # caller's payload must never be mutated
+    posted = calls[0][2]
+    assert posted["embeds"][0]["author"] == {"name": "[4K] Grabbed", "icon_url": "https://example.invalid/icon.png"}
+    assert posted["embeds"][1]["author"] == {"name": ""}
+    assert "author" not in posted["embeds"][2]
+
+    already_tagged = {"embeds": [{"author": {"name": "[4K] New movie available"}}]}
+    wh.edit("msg-42", already_tagged)
+    assert calls[1][0] == "edit" and calls[1][1] == "msg-42"
+    assert calls[1][2]["embeds"][0]["author"]["name"] == "[4K] New movie available"
+
+    fresh_edit = {"embeds": [{"author": {"name": "Download failed"}}]}
+    wh.edit("msg-42", fresh_edit)
+    assert calls[2][2]["embeds"][0]["author"]["name"] == "[4K] Download failed"
+    assert fresh_edit["embeds"][0]["author"]["name"] == "Download failed"
+
+
+def test_multi_announcer_isolates_instance_failures():
+    from radarr_agent import announce
+    from radarr_agent.__main__ import _MultiAnnouncer
+
+    events = []
+
+    class FailingAnnouncer:
+        name = "Release Bot"
+
+        def __init__(self):
+            self.beat = None
+
+        def poll(self, now=None):
+            raise RuntimeError("boom poll")
+
+        def check_library(self, now=None):
+            raise ValueError("boom library")
+
+    class HealthyAnnouncer:
+        name = "Release Bot"
+
+        def __init__(self):
+            self.beat = None
+
+        def poll(self, now=None):
+            events.append(("poll", now))
+            return 3
+
+        def check_library(self, now=None):
+            events.append(("library", now))
+            return 2
+
+    a1, a2 = FailingAnnouncer(), HealthyAnnouncer()
+    multi = _MultiAnnouncer([a1, a2])
+    cb = lambda: events.append(("beat", None))
+    multi.beat = cb
+    assert multi.beat is cb and a1.beat is cb and a2.beat is cb
+    assert multi.name == "Release Bot"
+    assert _MultiAnnouncer([]).name == announce.BOT_NAME
+
+    assert multi.poll(100.0) == 3
+    assert multi.check_library(200.0) == 2
+    assert events == [("poll", 100.0), ("library", 200.0)]
+
+
+def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
+    from radarr_agent.__main__ import _TaggedWebhook, make_announcer
+    from radarr_agent.config import RadarrInstance
+
+    alerts = []
+
+    class RecordingOutbox:
+        def __init__(self, urls):
+            self.urls = urls
+
+        def send(self, msg):
+            alerts.append((self.urls, msg))
+            return True
+
+    monkeypatch.setattr("radarr_agent.__main__.Outbox", RecordingOutbox)
+
+    c = Config(
+        instances=[
+            RadarrInstance("Main Movies", "main-movies", "http://radarr-main:7878", "k1", "https://movies.example.invalid/"),
+            RadarrInstance("Radarr 4K", "radarr-4k", "http://radarr-4k:7879", "k2", "", "4K"),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        notify_urls=["ntfy://ntfy.local/alerts"],
+        announce_webhook_url=HOOK,
+    )
+
+    a0 = make_announcer(c, client=object(), instance=c.instances[0], index=0)
+    assert a0.flavour == "radarr"
+    assert a0.path == str(tmp_path / "announce.json")
+    assert a0.public_url == "https://movies.example.invalid"
+    assert not isinstance(a0.webhook, _TaggedWebhook)
+    assert a0.webhook.url == HOOK
+    a0.alert("warning", "disk full")
+    assert alerts[-1][1].author == "Radarr (Main Movies) #announce"
+
+    a1 = make_announcer(c, client=object(), instance=c.instances[1], index=1)
+    assert a1.flavour == "radarr"
+    assert a1.path == str(tmp_path / "announce-radarr-4k.json")
+    assert a1.public_url == ""
+    assert isinstance(a1.webhook, _TaggedWebhook)
+    assert a1.webhook.tag == "4K" and a1.webhook.url == HOOK
+    a1.alert("error", "webhook gone")
+    assert alerts[-1][1].author == "Radarr (Radarr 4K) #announce"
+
+    # Primary explicitly named "Radarr" keeps the unsuffixed author label
+    c_default_name = Config(
+        instances=[RadarrInstance("Radarr", "radarr", "http://radarr:7878", "k1")],
+        state_path=str(tmp_path / "state2.json"),
+        announce_webhook_url=HOOK,
+    )
+    a_primary = make_announcer(c_default_name, client=object(), instance=c_default_name.instances[0], index=0)
+    a_primary.alert("info", "ok")
+    assert alerts[-1][1].author == "Radarr #announce"
+
+
+def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
+    import io
+    from radarr_agent.__main__ import ACTION_TOOLS, bus_tools
+    from radarr_agent.bus import Approvals, Runtime, make_handler
+    from radarr_agent.config import RadarrInstance
+
+    # Single-instance compatibility: no "instance" property added
+    single_cfg = cfg(tmp_path)
+    single_tools = {t.name: t for t in bus_tools(single_cfg, Runtime("radarr"))}
+    assert "instance" not in single_tools["get_queue"].input_schema["properties"]
+    assert "instance" not in single_tools["remove_queue_item"].input_schema["properties"]
+
+    # Multi-instance routing
+    r_main = FakeRadarr(queue=[q(1, "dl-main")])
+    r_4k = FakeRadarr(queue=[q(2, "dl-4k")])
+    r_main.health = lambda: [{"source": "MainHealth", "type": "warning", "message": "main warn"}]
+    r_4k.health = lambda: [{"source": "FourKHealth", "type": "error", "message": "4k err"}]
+
+    multi_cfg = Config(
+        instances=[
+            RadarrInstance("Main Movies", "main-movies", "http://radarr-main:7878", "k1"),
+            RadarrInstance("Radarr 4K", "radarr-4k", "http://radarr-4k:7879", "k2"),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        dry_run=False,
+    )
+    tools = {
+        t.name: t
+        for t in bus_tools(multi_cfg, Runtime("radarr"), clients={"main-movies": r_main, "radarr-4k": r_4k})
+    }
+
+    assert "instance" not in tools["agent_status"].input_schema["properties"]
+    assert "instance" not in tools["agent_last_diagnosis"].input_schema["properties"]
+    assert "instance" not in tools["agent_run_check"].input_schema["properties"]
+
+    expected_domain = {
+        "get_health", "get_queue", "get_manual_import_candidates", "get_recent_logs",
+        "get_import_lists", "get_paths_and_storage", "remove_queue_item", "import_files", "run_command",
+    }
+    for name in expected_domain:
+        sch = tools[name].input_schema
+        assert sch["properties"]["instance"] == {
+            "type": "string",
+            "enum": ["main-movies", "radarr-4k"],
+            "description": "Radarr instance to query (default: main-movies).",
+        }
+        assert "instance" not in sch["required"]
+        assert tools[name].read_only is (name not in ACTION_TOOLS)
+
+    # Default routes to first instance; explicit instance routes to target
+    default_q = json.loads(tools["get_queue"].fn())
+    assert [r["downloadId"] for r in default_q] == ["dl-main"]
+
+    none_q = json.loads(tools["get_queue"].fn(instance=None))
+    assert [r["downloadId"] for r in none_q] == ["dl-main"]
+
+    fourk_q = json.loads(tools["get_queue"].fn(instance="radarr-4k"))
+    assert [r["downloadId"] for r in fourk_q] == ["dl-4k"]
+
+    res_act = tools["remove_queue_item"].fn(queue_id=9, blocklist=True, search_again=False, instance="radarr-4k")
+    assert res_act.startswith("Done:")
+    assert r_main.calls == []
+    assert r_4k.calls == [("remove", 9, {"remove_from_client": True, "blocklist": True, "skip_redownload": True})]
+
+    err = tools["get_queue"].fn(instance="unknown-slug")
+    assert err == "Error: unknown instance 'unknown-slug' (valid: main-movies, radarr-4k)"
+
+    # Verify via MCP JSON-RPC handler (without loopback socket)
+    class _Buf(io.BytesIO):
+        def close(self):
+            pass
+
+    class FakeSock:
+        def __init__(self, raw: bytes):
+            self._r = io.BytesIO(raw)
+            self._w = _Buf()
+
+        def settimeout(self, t):
+            pass
+
+        def makefile(self, mode, *a, **kw):
+            return self._r if "r" in mode else self._w
+
+        def sendall(self, data):
+            self._w.write(data)
+
+    handler = make_handler("tok", tools, "radarr-agent", "1.0", Approvals("radarr", []))
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_health", "arguments": {"instance": "radarr-4k"}},
+    }).encode("utf-8")
+    req = (
+        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        f"Authorization: Bearer tok\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("utf-8") + body
+    sock = FakeSock(req)
+    handler(sock, ("127.0.0.1", 12345), None)
+    resp_json = json.loads(sock._w.getvalue().decode("utf-8").partition("\r\n\r\n")[2])
+    assert resp_json["result"]["isError"] is False
+    assert "FourKHealth" in resp_json["result"]["content"][0]["text"]
+
+
+def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
+    import requests
+    from radarr_agent import __main__ as main_mod
+    from radarr_agent.bus import Runtime
+    from radarr_agent.config import RadarrInstance
+    from radarr_agent.findings import Finding
+
+    secret_1 = "SECRET_API_KEY_ONE_999"
+    secret_2 = "SECRET_API_KEY_TWO_888"
+
+    c = Config(
+        instances=[
+            RadarrInstance("Main Movies", "main-movies", "http://radarr-main:7878", secret_1),
+            RadarrInstance("Radarr 4K", "radarr-4k", "http://radarr-4k:7879", secret_2),
+        ],
+        state_path=str(tmp_path / "state.json"),
+        dry_run=False,
+    )
+
+    class DownClient(FakeRadarr):
+        def status(self):
+            raise requests.ConnectionError("refused")
+
+    class HealthyClient(FakeRadarr):
+        def __init__(self):
+            super().__init__(lists=[{"id": 9, "name": "TMDB Popular", "implementation": "TMDbPopularImport", "fields": []}])
+            self.deleted = []
+
+        def status(self):
+            return {"version": "5.0"}
+
+        def health(self):
+            return [{"source": "IndexerStatusCheck", "type": "error", "message": "4k indexer down"}]
+
+        def import_list_movies(self):
+            return [{"tmdbId": 100, "lists": [9]}]
+
+        def library(self):
+            return [{
+                "id": 42,
+                "title": "Seoul Station",
+                "year": 2026,
+                "tmdbId": 100,
+                "added": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+                "originalLanguage": {"name": "Korean"},
+            }]
+
+        def delete_movie(self, movie_id, *, delete_files, add_exclusion):
+            self.deleted.append((movie_id, delete_files, add_exclusion))
+
+    clients = {
+        "http://radarr-main:7878": DownClient(),
+        "http://radarr-4k:7879": HealthyClient(),
+    }
+    runners = main_mod.build_runners(c, client_factory=lambda url, key: clients[url])
+    assert len(runners) == 2
+    assert runners[0].state.path == str(tmp_path / "state.json")
+    assert runners[1].state.path == str(tmp_path / "state-radarr-4k.json")
+    assert runners[0].notifier.author == "Radarr agent (Main Movies)" and runners[0].notifier.agent_id == "radarr"
+    assert runners[1].notifier.author == "Radarr agent (Radarr 4K)" and runners[1].notifier.agent_id == "radarr-radarr-4k"
+
+    # Primary explicitly named "Radarr" in multi-instance keeps unsuffixed "Radarr agent"
+    named_primary_runners = main_mod.build_runners(
+        Config(
+            instances=[
+                RadarrInstance("Radarr", "radarr", "http://radarr-main:7878", secret_1),
+                RadarrInstance("Radarr 4K", "radarr-4k", "http://radarr-4k:7879", secret_2),
+            ],
+            state_path=str(tmp_path / "named.json"),
+        ),
+        client_factory=lambda url, key: HealthyClient(),
+    )
+    assert named_primary_runners[0].notifier.author == "Radarr agent"
+    assert named_primary_runners[0].notifier.agent_id == "radarr"
+    assert named_primary_runners[1].notifier.author == "Radarr agent (Radarr 4K)"
+    assert named_primary_runners[1].notifier.agent_id == "radarr-radarr-4k"
+
+    # Single-instance runner keeps default author & agent_id
+    single_runners = main_mod.build_runners(
+        Config(instances=[RadarrInstance("Radarr 4K", "radarr-4k", "http://radarr-4k:7879", secret_2)],
+               state_path=str(tmp_path / "s1.json")),
+        client_factory=lambda url, key: HealthyClient(),
+    )
+    assert single_runners[0].notifier.author == "Radarr agent" and single_runners[0].notifier.agent_id == "radarr"
+
+    # Pre-seed languages "since" on runner 1 so check_list_languages exercises delete + report forwarding
+    runners[1].state["languages"]["since"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+
+    escalations = []
+    monkeypatch.setattr(
+        main_mod,
+        "escalate",
+        lambda radarr, state, cfg, findings, instance_name="": escalations.append((instance_name, [f.key for f in findings])) or (
+            "Check 4k indexer" if findings else None
+        ),
+    )
+
+    reports = []
+    rt = Runtime("radarr", revision="abcdef1234567890")
+    all_findings = main_mod.run_all_cycles(c, runners, rt, report=reports.append)
+    # Main Movies returned [] (down, logged/notified/recorded), Radarr 4K returned 1 finding + language report
+    assert len(all_findings) == 1 and all_findings[0].key.startswith("health:IndexerStatusCheck")
+    assert escalations == [("Radarr 4K", [all_findings[0].key])]
+    assert clients["http://radarr-4k:7879"].deleted == [(42, True, True)]
+    assert len(reports) == 1 and "Seoul Station (2026)" in reports[0].title
+
+    snap = rt.snapshot()
+    assert snap["agent"] == "radarr" and snap["revision"] == "abcdef123456"
+    assert snap["lastCycleSecondsAgo"] is not None
+    assert [f["instance"] for f in snap["openFindings"]] == ["main-movies", "radarr-4k"]
+    assert snap["openFindings"][0]["summary"] == "Main Movies is unreachable at http://radarr-main:7878: refused"
+    assert secret_1 not in json.dumps(snap) and secret_2 not in json.dumps(snap)
+    assert set(snap["instances"]) == {"main-movies", "radarr-4k"}
+    assert snap["instances"]["main-movies"]["openFindings"][0]["key"] == "radarr:down"
+    assert snap["instances"]["radarr-4k"]["openFindings"][0]["key"] == all_findings[0].key
+
+    diag = rt.diagnosis()
+    assert diag["diagnosis"] == "Check 4k indexer" and diag["secondsAgo"] is not None
+    assert diag["instances"]["main-movies"] == {"diagnosis": None, "secondsAgo": None}
+    assert diag["instances"]["radarr-4k"]["diagnosis"] == "Check 4k indexer"
+    assert diag["instances"]["radarr-4k"]["secondsAgo"] is not None
+
+    # A subsequent record with diagnosis=None preserves prior diagnosis for that instance
+    rt.record([], None, instance="radarr-4k")
+    diag_after = rt.diagnosis()
+    assert diag_after["instances"]["radarr-4k"]["diagnosis"] == "Check 4k indexer"
+
+    # Unhandled crash in one runner must not prevent subsequent runners from executing
+    class CrashingClient(HealthyClient):
+        def status(self):
+            raise RuntimeError("unexpected crash")
+
+    runners[0].radarr = CrashingClient()
+    escalations.clear()
+    res_after_crash = main_mod.run_all_cycles(c, runners, rt, report=reports.append)
+    assert len(res_after_crash) == 1 and escalations == [("Radarr 4K", [all_findings[0].key])]
+
+    # Single-instance Runtime.record and 4-arg escalate backwards compatibility
+    rt_single = Runtime("radarr")
+    rt_single.record([Finding("k", "broken")], "fix it")
+    assert "instances" not in rt_single.snapshot()
+    assert "instances" not in rt_single.diagnosis()
+    assert "instance" not in rt_single.snapshot()["openFindings"][0]
+
+    from radarr_agent.notify import Notifier
+    monkeypatch.setattr(main_mod, "escalate", lambda r, st, c_, fs: "4-arg ok" if fs else None)
+    single_c = cfg(tmp_path)
+    single_st = State(single_c.state_path)
+    single_rt = Runtime("radarr")
+    single_findings = main_mod.run_cycle(
+        single_c,
+        HealthyClient(),
+        single_st,
+        Notifier([], 12, single_st, dry_run=True),
+        single_rt,
+        report=lambda msg: None,
+    )
+    assert len(single_findings) == 1
+    assert "instances" not in single_rt.snapshot()
+    assert single_rt.diagnosis()["diagnosis"] == "4-arg ok"
+
+
+def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypatch, caplog):
+    import logging
+    import sys
+    from radarr_agent import __main__ as main_mod
+
+    secret_1 = "SECRET_MAIN_API_KEY_111"
+    secret_2 = "SECRET_4K_API_KEY_222"
+    seen_urls = []
+
+    class StubRadarr(FakeRadarr):
+        def __init__(self, url, api_key):
+            super().__init__()
+            seen_urls.append((url, api_key))
+
+        def status(self):
+            return {"version": "5.0"}
+
+        def health(self):
+            return []
+
+        def import_list_movies(self):
+            return []
+
+        def library(self):
+            return []
+
+    monkeypatch.setenv(
+        "RADARR_INSTANCES",
+        f"Main Movies | http://radarr-main:7878 | {secret_1}; Radarr 4K | http://radarr-4k:7879 | {secret_2} | | 4K",
+    )
+    monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setenv("HEALTH_DIR", str(tmp_path / "health"))
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("LIST_LANGUAGES", "English,Japanese")
+    monkeypatch.delenv("ANNOUNCE_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("AGENT_BUS_TOKEN", raising=False)
+    monkeypatch.setattr(main_mod, "Radarr", StubRadarr)
+    monkeypatch.setattr(sys, "argv", ["radarr_agent", "--once"])
+
+    with caplog.at_level(logging.INFO):
+        main_mod.main()
+
+    assert [u for u, _ in seen_urls] == ["http://radarr-main:7878", "http://radarr-4k:7879"]
+    assert "Starting: 2 instance(s)" in caplog.text
+    assert "main-movies=http://radarr-main:7878" in caplog.text
+    assert "radarr-4k=http://radarr-4k:7879" in caplog.text
+    assert "list_languages=English,Japanese" in caplog.text
+    assert secret_1 not in caplog.text
+    assert secret_2 not in caplog.text
+
+
+@pytest.mark.parametrize("path", [".github/workflows/deploy.yml", ".public/overlay/.github/workflows/deploy.yml"])
+def test_deploy_workflows_render_radarr_instances(path):
+    import pathlib
+    import re
+
+    wf_path = pathlib.Path(__file__).resolve().parent.parent / path
+    if not wf_path.exists():
+        pytest.skip(f"{path} is not present (e.g. in public mirror)")
+    wf = wf_path.read_text(encoding="utf-8")
+    step = wf.split("- name: Render agent.env", 1)[1].split("- name:", 1)[0]
+    env_block, run_block = step.split("run: |", 1)
+    given = set(re.findall(r"^\s+([A-Z_]+): \$\{\{ (?:vars|secrets)\.", env_block, re.M))
+    written = set(re.findall(r"[A-Z_]+", re.search(r"for v in (.*?); do", run_block, re.S).group(1)))
+    assert "RADARR_INSTANCES" in given
+    assert "RADARR_INSTANCES" in written
+    assert given <= written
+    assert "RADARR_INSTANCES=$(printf '%s' \"$RADARR_INSTANCES\" | tr '\\r\\n' ';;')" in run_block
+    assert "REPLACE_ME" in run_block and "UNSET" in run_block
+    if "sync-public" in wf:
+        sync = wf.split("sync-public:", 1)[1]
+        assert "RADARR_INSTANCES: ${{ secrets.RADARR_INSTANCES }}" in sync
+        assert "RADARR_INSTANCES" in re.search(r"CANARY_VARS: (.*)", sync).group(1).split()
+        assert "RADARR_INSTANCES" in re.search(r"CANARY_SPLIT_VARS: (.*)", sync).group(1).split()
+
+
+def test_public_scan_splits_pipe_and_semicolon_canaries(monkeypatch):
+    import importlib.util
+    import pathlib
+
+    scan_path = pathlib.Path(__file__).resolve().parent.parent / ".public" / "scan.py"
+    if not scan_path.exists():
+        pytest.skip(".public/scan.py is not present (e.g. in public mirror)")
+    spec = importlib.util.spec_from_file_location("public_scan", scan_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("CANARY_VARS", "RADARR_INSTANCES")
+    monkeypatch.setenv("CANARY_SPLIT_VARS", "RADARR_INSTANCES")
+    monkeypatch.setenv(
+        "RADARR_INSTANCES",
+        "Radarr | http://radarr.internal:7878 | secretkey1234567890;4K | http://radarr4k.internal:7879 | otherkey1234567890 | 4K",
+    )
+    vals = {val for name, val in mod.canaries() if name == "RADARR_INSTANCES"}
+    assert "http://radarr.internal:7878" in vals
+    assert "http://radarr4k.internal:7879" in vals
+    assert "secretkey1234567890" in vals
+    assert "otherkey1234567890" in vals
+    assert "Radarr" not in vals
+    assert "4K" not in vals
+

@@ -3,7 +3,92 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+_PLACEHOLDERS = {"REPLACE_ME", "UNSET"}
+
+
+def _is_http_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def slugify(name: str) -> str:
+    """Turn an instance display name into a filesystem- and identifier-safe slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug:
+        raise SystemExit("Radarr instance name must contain at least one alphanumeric character")
+    return slug
+
+
+@dataclass(frozen=True)
+class RadarrInstance:
+    name: str
+    slug: str
+    url: str
+    api_key: str = field(repr=False)
+    public_url: str = ""
+    announce_tag: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "url", self.url.rstrip("/"))
+        object.__setattr__(self, "public_url", self.public_url.rstrip("/"))
+
+    @property
+    def link_base(self) -> str:
+        return (self.public_url or self.url).rstrip("/")
+
+
+def parse_instances(raw: str) -> list[RadarrInstance]:
+    """Parse RADARR_INSTANCES entries (`name | url | api_key [| public_url] [| announce_tag]`)."""
+    entries = [
+        chunk.strip()
+        for chunk in re.split(r"[\r\n;]+", raw)
+        if chunk.strip() and chunk.strip() not in _PLACEHOLDERS
+    ]
+    instances: list[RadarrInstance] = []
+    seen_slugs: set[str] = set()
+    for idx, entry in enumerate(entries, 1):
+        parts = [part.strip() for part in entry.split("|")]
+        if not 3 <= len(parts) <= 5:
+            raise SystemExit(
+                f"RADARR_INSTANCES entry {idx}: expected 3 to 5 '|'-separated fields"
+            )
+        name, url, api_key = parts[0], parts[1], parts[2]
+        public_url = parts[3] if len(parts) >= 4 else ""
+        announce_tag = parts[4] if len(parts) >= 5 else ""
+
+        if not name:
+            raise SystemExit(f"RADARR_INSTANCES entry {idx}: instance name is required")
+        try:
+            slug = slugify(name)
+        except SystemExit as exc:
+            raise SystemExit(f"RADARR_INSTANCES entry {idx}: {exc}") from None
+        if slug in seen_slugs:
+            raise SystemExit(f"RADARR_INSTANCES entry {idx}: duplicate instance slug '{slug}'")
+        if not _is_http_url(url):
+            raise SystemExit(f"RADARR_INSTANCES entry {idx}: url must start with http:// or https://")
+        if not api_key:
+            raise SystemExit(f"RADARR_INSTANCES entry {idx}: api_key is required")
+        if public_url and not _is_http_url(public_url):
+            raise SystemExit(
+                f"RADARR_INSTANCES entry {idx}: public_url must start with http:// or https://"
+            )
+
+        seen_slugs.add(slug)
+        instances.append(
+            RadarrInstance(
+                name=name,
+                slug=slug,
+                url=url,
+                api_key=api_key,
+                public_url=public_url,
+                announce_tag=announce_tag,
+            )
+        )
+    return instances
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -25,10 +110,11 @@ def _list(name: str, default: str = "") -> list[str]:
 
 @dataclass
 class Config:
-    radarr_url: str
-    radarr_api_key: str
+    radarr_url: str = ""
+    radarr_api_key: str = ""
     # URL used in notification links; defaults to radarr_url (often a container hostname).
     radarr_public_url: str = ""
+    instances: list[RadarrInstance] = field(default_factory=list)
 
     interval_minutes: int = 10
     dry_run: bool = True
@@ -71,6 +157,36 @@ class Config:
     announce_max_age_hours: int = 24
     announce_name: str = ""  # who posts; empty = by agent ("Radarr")
 
+    def __post_init__(self) -> None:
+        if not self.instances and (self.radarr_url or self.radarr_api_key):
+            self.radarr_url = self.radarr_url.rstrip("/")
+            self.radarr_public_url = self.radarr_public_url.rstrip("/")
+            self.instances = [
+                RadarrInstance(
+                    name="Radarr",
+                    slug="radarr",
+                    url=self.radarr_url,
+                    api_key=self.radarr_api_key,
+                    public_url=self.radarr_public_url,
+                )
+            ]
+        elif self.instances and not self.radarr_url:
+            first = self.instances[0]
+            self.radarr_url = first.url
+            if not self.radarr_api_key:
+                self.radarr_api_key = first.api_key
+            if not self.radarr_public_url:
+                self.radarr_public_url = first.public_url
+
+    def instance_state_path(self, slug: str, index: int) -> str:
+        if index == 0:
+            return self.state_path
+        return os.path.join(os.path.dirname(self.state_path) or ".", f"state-{slug}.json")
+
+    def instance_announce_path(self, slug: str, index: int) -> str:
+        filename = "announce.json" if index == 0 else f"announce-{slug}.json"
+        return os.path.join(os.path.dirname(self.state_path) or ".", filename)
+
     @property
     def escalation_enabled(self) -> bool:
         return bool(self.opencode_api_key)
@@ -81,14 +197,23 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        url = os.environ.get("RADARR_URL", "").strip()
-        key = os.environ.get("RADARR_API_KEY", "").strip()
-        if not url or not key:
-            raise SystemExit("RADARR_URL and RADARR_API_KEY are required")
+        instances = parse_instances(os.environ.get("RADARR_INSTANCES", ""))
+        if not instances:
+            url = os.environ.get("RADARR_URL", "").strip()
+            key = os.environ.get("RADARR_API_KEY", "").strip()
+            if not url or not key:
+                raise SystemExit("RADARR_INSTANCES (or RADARR_URL and RADARR_API_KEY) is required")
+            instances = [
+                RadarrInstance(
+                    name="Radarr",
+                    slug="radarr",
+                    url=url,
+                    api_key=key,
+                    public_url=os.environ.get("RADARR_PUBLIC_URL", "").strip(),
+                )
+            ]
         return cls(
-            radarr_url=url.rstrip("/"),
-            radarr_api_key=key,
-            radarr_public_url=os.environ.get("RADARR_PUBLIC_URL", "").strip(),
+            instances=instances,
             interval_minutes=_int("INTERVAL_MINUTES", 10),
             dry_run=_bool("DRY_RUN", True),
             state_path=os.environ.get("STATE_PATH", "/data/state.json"),
