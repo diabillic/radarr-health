@@ -183,6 +183,14 @@ class Radarr:
             "addImportExclusion": str(_require_bool(add_exclusion, "add_exclusion")).lower(),
         })
 
+    def add_import_list_exclusion(self, tmdb_id: int, title: str, year: int) -> dict:
+        tmdb_id = _require_int_id(tmdb_id, "tmdb_id")
+        return self._req(
+            "POST",
+            "/exclusions",
+            json={"tmdbId": tmdb_id, "movieTitle": str(title or ""), "movieYear": int(year or 0)},
+        ) or {}
+
     def manual_import(self, files: list[dict], import_mode: str = "auto") -> dict:
         return self.command("ManualImport", files=files, importMode=import_mode)
 

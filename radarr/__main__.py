@@ -13,13 +13,14 @@ from typing import Any, Callable
 
 import requests
 
-from . import announce, health
+from . import announce, health, list_bot
 from .bus import Approvals, BusTool, Runtime, serve_mcp
 from .config import Config, RadarrInstance
 from .escalate import Tool, _build_tools, escalate
 from .findings import Finding
 from .importlists import HEALTH_SOURCE, check_import_lists
 from .languages import check_list_languages
+from .list_review import ListReviewManager
 from .notice import AGENT_NAME, AVATAR, Message, Outbox
 from .notify import Notifier
 from .queue import check_queue
@@ -202,6 +203,7 @@ def run_cycle(
     runtime: Runtime | None = None,
     report=lambda msg: None,
     instance: RadarrInstance | None = None,
+    list_review: ListReviewManager | None = None,
 ) -> list[Finding]:
     now = datetime.now(timezone.utc)
     url = instance.url if instance else cfg.radarr_url
@@ -241,6 +243,15 @@ def run_cycle(
     except (requests.RequestException, RadarrError) as exc:
         log.exception("list language check failed")
         findings.append(Finding("check:list languages", f"The list language check failed: {exc}", "error"))
+    if list_review is not None:
+        inst = instance or (cfg.instances[0] if cfg.instances else RadarrInstance(
+            name="Radarr", slug="radarr", url=cfg.radarr_url, api_key=cfg.radarr_api_key, public_url=cfg.radarr_public_url
+        ))
+        try:
+            list_review.check_instance(inst, radarr, state, now)
+        except (requests.RequestException, RadarrError) as exc:
+            log.exception("list review check failed")
+            findings.append(Finding("check:list review", f"The list review check failed: {exc}", "error"))
 
     try:
         diagnosis = (
@@ -302,13 +313,23 @@ def run_all_cycles(
     runners: list[InstanceRunner],
     runtime: Runtime | None = None,
     report=lambda msg: None,
+    list_review: ListReviewManager | None = None,
 ) -> list[Finding]:
     """Run check cycles sequentially across all configured instances with per-instance isolation."""
     all_findings: list[Finding] = []
     for runner in runners:
         try:
             all_findings.extend(
-                run_cycle(cfg, runner.radarr, runner.state, runner.notifier, runtime, report=report, instance=runner.instance)
+                run_cycle(
+                    cfg,
+                    runner.radarr,
+                    runner.state,
+                    runner.notifier,
+                    runtime,
+                    report=report,
+                    instance=runner.instance,
+                    list_review=list_review,
+                )
             )
         except Exception:
             log.exception("Cycle crashed for instance %s", runner.instance.slug)
@@ -371,19 +392,23 @@ def main() -> None:
         threading.Thread(target=announce.run, args=(announcer, cfg.announce_seconds, library_every),
                          name="announce", daemon=True).start()
         log.info("Posting to #announce as %s every %ss", announcer.name, cfg.announce_seconds)
+    list_review: ListReviewManager | None = None
+    if cfg.list_review_enabled and not args.once:
+        list_review = ListReviewManager(cfg, report=reporter)
+        list_bot.start_bot_thread(cfg.discord_bot_token, cfg.list_review_channel_id, list_review)
     inst_summary = ", ".join(f"{inst.slug}={inst.url}" for inst in cfg.instances)
     log.info(
         "Starting: %d instance(s) [%s] dry_run=%s escalation=%s llm_actions=%s bus=%s approvals=%s/%s bot_alerts=%s interval=%smin "
-        "list_languages=%s",
+        "list_languages=%s list_review=%s",
         len(cfg.instances), inst_summary, cfg.dry_run, cfg.escalation_enabled, cfg.llm_actions,
         bool(cfg.bus_token), approvals.enabled, approvals.mode, bool(cfg.bot_alert_url), cfg.interval_minutes,
-        ",".join(cfg.list_languages) or "off",
+        ",".join(cfg.list_languages) or "off", bool(list_review),
     )
 
     while True:
         health.beat("checks", cfg.interval_minutes * 60 + CYCLE_GRACE)
         try:
-            findings = run_all_cycles(cfg, runners, runtime, report=reporter)
+            findings = run_all_cycles(cfg, runners, runtime, report=reporter, list_review=list_review)
             log.info("Cycle done: %d finding(s)", len(findings))
         except Exception:  # keep the daemon alive; next cycle may succeed
             log.exception("Cycle crashed")
