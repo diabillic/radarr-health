@@ -1,8 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
-from radarr_agent.config import Config
-from radarr_agent.languages import check_list_languages
-from radarr_agent.state import State
+from radarr.config import Config
+from radarr.languages import check_list_languages
+from radarr.state import State
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 EARLIER = (NOW - timedelta(days=2)).isoformat()

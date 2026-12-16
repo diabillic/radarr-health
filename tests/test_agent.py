@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from radarr_agent.config import Config
-from radarr_agent.escalate import _build_tools, _redact, escalate, run_agent
-from radarr_agent.importlists import BACKDATED_EXPIRY, check_import_lists, parse_dt
-from radarr_agent.queue import check_queue
-from radarr_agent.radarr import field_value
-from radarr_agent.state import State
+from radarr.config import Config
+from radarr.escalate import _build_tools, _redact, escalate, run_agent
+from radarr.importlists import BACKDATED_EXPIRY, check_import_lists, parse_dt
+from radarr.queue import check_queue
+from radarr.radarr import field_value
+from radarr.state import State
 
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc)
 
@@ -394,7 +394,7 @@ def test_get_health_tool_hides_ignored_sources(tmp_path):
 
 
 def test_escalation_disabled_without_key(tmp_path):
-    from radarr_agent.findings import Finding
+    from radarr.findings import Finding
     c = cfg(tmp_path)
     assert escalate(FakeRadarr(), State(c.state_path), c, [Finding("k", "x", escalate=True)]) is None
 
@@ -414,7 +414,7 @@ class FakeOutbox:
 
 
 def test_approvals_codes_attempts_expiry_and_fail_closed():
-    from radarr_agent.bus import Approvals, BusTool, schema
+    from radarr.bus import Approvals, BusTool, schema
     ran = []
     tool = BusTool("remove_queue_item", "remove", schema(), lambda queue_id: ran.append(queue_id) or "removed", read_only=False)
     sent = []
@@ -447,9 +447,9 @@ def _rpc(url, token, method, params=None, id_=1):
 
 
 def test_bus_mcp_endpoint_end_to_end(tmp_path):
-    from radarr_agent.__main__ import ACTION_TOOLS
-    from radarr_agent.bus import Approvals, BusTool, Runtime, schema, serve_mcp
-    from radarr_agent.findings import Finding
+    from radarr.__main__ import ACTION_TOOLS
+    from radarr.bus import Approvals, BusTool, Runtime, schema, serve_mcp
+    from radarr.findings import Finding
 
     rt = Runtime("radarr", revision="abc123")
     rt.record([Finding("dl:x", "'Show' removed and blocklisted.", "info", resolved=True)], "1. do the thing")
@@ -461,12 +461,12 @@ def test_bus_mcp_endpoint_end_to_end(tmp_path):
     ]
     approvals, sent = Approvals("radarr", []), []
     approvals.outbox = FakeOutbox(sent)
-    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "radarr-agent", approvals)
+    server = serve_mcp("127.0.0.1", 0, "s3cret", tools, "radarr", approvals)
     url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
     try:
         assert _rpc(url, "wrong", "tools/list").status_code == 401
         init = _rpc(url, "s3cret", "initialize", {"protocolVersion": "2025-06-18"}).json()["result"]
-        assert init["serverInfo"]["name"] == "radarr-agent" and "tools" in init["capabilities"]
+        assert init["serverInfo"]["name"] == "radarr" and "tools" in init["capabilities"]
         assert _rpc(url, "s3cret", "notifications/initialized", id_=None).status_code == 202
         listed = {t["name"]: t["annotations"] for t in _rpc(url, "s3cret", "tools/list").json()["result"]["tools"]}
         assert listed["get_queue"]["readOnlyHint"] and listed["remove_queue_item"]["destructiveHint"]
@@ -501,16 +501,16 @@ def test_bus_mcp_endpoint_end_to_end(tmp_path):
 
 
 def test_bus_tools_mark_radarr_actions_destructive(tmp_path):
-    from radarr_agent.__main__ import bus_tools
-    from radarr_agent.bus import Runtime
+    from radarr.__main__ import bus_tools
+    from radarr.bus import Runtime
     tools = {t.name: t for t in bus_tools(cfg(tmp_path), Runtime("radarr"))}
     assert not tools["remove_queue_item"].read_only and not tools["import_files"].read_only
     assert tools["get_queue"].read_only and tools["agent_status"].read_only
 
 
 def test_alerts_go_to_bot_first_then_fall_back(tmp_path, monkeypatch):
-    from radarr_agent import notify
-    from radarr_agent.findings import Finding
+    from radarr import notify
+    from radarr.findings import Finding
     sent, pushed = [], []
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st, bot_url="http://bot:8766/alert", bot_token="t")
@@ -541,7 +541,7 @@ def test_deploy_renders_every_setting_it_is_given():
 
 
 def test_client_approval_mode_runs_audited_and_fails_closed():
-    from radarr_agent.bus import Approvals, BusTool, schema
+    from radarr.bus import Approvals, BusTool, schema
     events = []
     tool = BusTool("remove_queue_item", "remove", schema(), lambda queue_id: events.append(("ran", queue_id)) or "removed",
                    read_only=False)
@@ -571,7 +571,7 @@ def test_client_approval_mode_runs_audited_and_fails_closed():
 
 
 def test_health_fails_when_a_loop_is_overdue_or_an_endpoint_is_down(tmp_path, monkeypatch):
-    from radarr_agent import health
+    from radarr import health
 
     monkeypatch.setenv("HEALTH_DIR", str(tmp_path / "health"))
     assert health.check()[0] == ["nothing has checked in yet"]
@@ -588,20 +588,20 @@ def test_health_fails_when_a_loop_is_overdue_or_an_endpoint_is_down(tmp_path, mo
 
 
 def test_discord_posts_are_sent_under_the_agents_own_name(monkeypatch):
-    from radarr_agent import notice
+    from radarr import notice
 
     posted = []
     monkeypatch.setattr(notice, "_post_webhook", lambda url, payload: posted.append(payload) or True)
     url = "https://discord.com/api/webhooks/" + "1/fake-TOKEN"  # split so secret scanners don't flag it
     assert notice.Outbox([url]).send(notice.Message("hi"))
     notice.Outbox([url], username="Someone else").send(notice.Message("hi"))
-    assert [p["username"] for p in posted] == ["radarr-agent", "Someone else"]
+    assert [p["username"] for p in posted] == ["radarr", "Someone else"]
     assert posted[0]["avatar_url"].endswith("/png/radarr.png")
 
 
 def test_undelivered_digest_is_retried(tmp_path):
-    from radarr_agent import notify
-    from radarr_agent.findings import Finding
+    from radarr import notify
+    from radarr.findings import Finding
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st)
     sent, ok = [], [False]
@@ -620,7 +620,7 @@ def test_undelivered_digest_is_retried(tmp_path):
 # --- P0 security hardening tests ---
 
 def test_remove_queue_item_rejects_path_traversal_and_bool(tmp_path):
-    from radarr_agent.radarr import Radarr
+    from radarr.radarr import Radarr
 
     calls = []
 
@@ -702,7 +702,7 @@ def test_remove_queue_item_rejects_path_traversal_and_bool(tmp_path):
 
 def test_bus_rejects_negative_content_length_and_wrong_arg_types():
     import io
-    from radarr_agent.bus import Approvals, BusTool, MAX_BODY, make_handler, schema
+    from radarr.bus import Approvals, BusTool, MAX_BODY, make_handler, schema
 
     class _Buf(io.BytesIO):
         def close(self):
@@ -771,7 +771,7 @@ def test_bus_rejects_negative_content_length_and_wrong_arg_types():
         read_only=True,
     )
     tools = {t.name: t for t in (remove_tool, typed_tool)}
-    H = make_handler("s3cret", tools, "radarr-agent", "1.0", approvals)
+    H = make_handler("s3cret", tools, "radarr", "1.0", approvals)
 
     status, _, timeouts = call_handler(H, post_req(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()))
     assert status == 200 and timeouts == [30]
@@ -864,8 +864,8 @@ def test_bus_rejects_negative_content_length_and_wrong_arg_types():
 # --- P1 hardening: escalation marking, deadline, error wrapper, notify fallback, prompt ---
 
 def test_escalate_marks_only_when_diagnosis_returned(tmp_path, monkeypatch):
-    from radarr_agent import escalate as esc
-    from radarr_agent.findings import Finding
+    from radarr import escalate as esc
+    from radarr.findings import Finding
     c = cfg(tmp_path, opencode_api_key="k")
     st = State(c.state_path)
     pending = [Finding("k", "x", escalate=True)]
@@ -880,7 +880,7 @@ def test_escalate_marks_only_when_diagnosis_returned(tmp_path, monkeypatch):
 
 
 def test_run_agent_stops_at_deadline(monkeypatch):
-    from radarr_agent import escalate as esc
+    from radarr import escalate as esc
     monkeypatch.setattr(esc, "DEADLINE_SECONDS", -1)
     llm = ScriptedLLM([{"finish_reason": "stop", "message": {"role": "assistant", "content": "late"}}])
     assert esc.run_agent(llm, [], "p") is None
@@ -899,8 +899,8 @@ def test_tool_call_wrapper_survives_network_errors(tmp_path):
 
 
 def test_failed_bot_with_no_fallback_targets_is_not_delivered(tmp_path, monkeypatch):
-    from radarr_agent import notify
-    from radarr_agent.findings import Finding
+    from radarr import notify
+    from radarr.findings import Finding
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier([], 12, st, bot_url="http://bot:8766/alert", bot_token="t")
     monkeypatch.setattr(notify, "push_alert", lambda *a: False)
@@ -910,12 +910,12 @@ def test_failed_bot_with_no_fallback_targets_is_not_delivered(tmp_path, monkeypa
 
 
 def test_system_prompt_marks_tool_output_untrusted():
-    from radarr_agent import escalate as esc
+    from radarr import escalate as esc
     assert "untrusted" in esc.SYSTEM_PROMPT
 
 
 def test_history_page_and_library_requests():
-    from radarr_agent.radarr import Radarr
+    from radarr.radarr import Radarr
 
     class Resp:
         status_code, content = 200, b"[]"
@@ -953,12 +953,12 @@ def test_config_announce_defaults(monkeypatch):
 
 
 def test_make_announcer(tmp_path, monkeypatch):
-    from radarr_agent.__main__ import make_announcer
+    from radarr.__main__ import make_announcer
     cfg = Config(radarr_url="http://radarr:7878", radarr_api_key="k", state_path=str(tmp_path / "state.json"),
                  announce_webhook_url=HOOK)
     a = make_announcer(cfg, client=object())
     assert (a.flavour, a.name, a.public_url, a.max_age) == ("radarr", "Release Bot", "", 24 * 3600)
-    from radarr_agent.notice import AVATAR as _icon
+    from radarr.notice import AVATAR as _icon
     assert a.avatar == _icon and a.icon == _icon  # posts show the app's icon, not Tux
     assert a.path == str(tmp_path / "announce.json") and a.webhook.url == HOOK
     cfg.radarr_public_url, cfg.announce_name = "https://media.example.invalid/", "Shows"
@@ -985,7 +985,7 @@ def test_deploy_workflows_render_announce(path):
 # --- multi-instance config, notifier, escalate ---
 
 def test_config_parses_multi_instance_env(tmp_path, monkeypatch):
-    from radarr_agent.config import RadarrInstance
+    from radarr.config import RadarrInstance
 
     monkeypatch.delenv("RADARR_URL", raising=False)
     monkeypatch.delenv("RADARR_API_KEY", raising=False)
@@ -1053,7 +1053,7 @@ def test_config_instances_placeholder_falls_back_to_legacy(tmp_path, monkeypatch
 
 
 def test_config_instances_validation_never_leaks_api_key():
-    from radarr_agent.config import parse_instances
+    from radarr.config import parse_instances
 
     secret = "super-secret-key-99999"
     bad_configs = [
@@ -1075,8 +1075,8 @@ def test_config_instances_validation_never_leaks_api_key():
 
 
 def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
-    from radarr_agent import notify
-    from radarr_agent.findings import Finding
+    from radarr import notify
+    from radarr.findings import Finding
 
     st = State(str(tmp_path / "s.json"))
     n = notify.Notifier(
@@ -1103,8 +1103,8 @@ def test_notifier_uses_custom_author_and_agent_id(tmp_path, monkeypatch):
 
 
 def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
-    from radarr_agent import escalate as esc
-    from radarr_agent.findings import Finding
+    from radarr import escalate as esc
+    from radarr.findings import Finding
 
     c = cfg(tmp_path, opencode_api_key="k")
     pending = [Finding("k", "x", escalate=True)]
@@ -1128,7 +1128,7 @@ def test_escalate_includes_instance_name_in_prompt(tmp_path, monkeypatch):
 # --- multi-instance runtime, #announce tagging, and MCP routing ---
 
 def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
-    from radarr_agent.__main__ import _TaggedWebhook
+    from radarr.__main__ import _TaggedWebhook
 
     calls = []
 
@@ -1176,8 +1176,8 @@ def test_tagged_webhook_prefixes_post_and_edit_without_mutating_or_doubling():
 
 
 def test_multi_announcer_isolates_instance_failures():
-    from radarr_agent import announce
-    from radarr_agent.__main__ import _MultiAnnouncer
+    from radarr import announce
+    from radarr.__main__ import _MultiAnnouncer
 
     events = []
 
@@ -1221,8 +1221,8 @@ def test_multi_announcer_isolates_instance_failures():
 
 
 def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
-    from radarr_agent.__main__ import _TaggedWebhook, make_announcer
-    from radarr_agent.config import RadarrInstance
+    from radarr.__main__ import _TaggedWebhook, make_announcer
+    from radarr.config import RadarrInstance
 
     alerts = []
 
@@ -1234,7 +1234,7 @@ def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
             alerts.append((self.urls, msg))
             return True
 
-    monkeypatch.setattr("radarr_agent.__main__.Outbox", RecordingOutbox)
+    monkeypatch.setattr("radarr.__main__.Outbox", RecordingOutbox)
 
     c = Config(
         instances=[
@@ -1277,9 +1277,9 @@ def test_make_announcer_for_secondary_tagged_instance(tmp_path, monkeypatch):
 
 def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
     import io
-    from radarr_agent.__main__ import ACTION_TOOLS, bus_tools
-    from radarr_agent.bus import Approvals, Runtime, make_handler
-    from radarr_agent.config import RadarrInstance
+    from radarr.__main__ import ACTION_TOOLS, bus_tools
+    from radarr.bus import Approvals, Runtime, make_handler
+    from radarr.config import RadarrInstance
 
     # Single-instance compatibility: no "instance" property added
     single_cfg = cfg(tmp_path)
@@ -1361,7 +1361,7 @@ def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
         def sendall(self, data):
             self._w.write(data)
 
-    handler = make_handler("tok", tools, "radarr-agent", "1.0", Approvals("radarr", []))
+    handler = make_handler("tok", tools, "radarr", "1.0", Approvals("radarr", []))
     body = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1381,10 +1381,10 @@ def test_bus_tools_multi_instance_routing_and_single_instance_compat(tmp_path):
 
 def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
     import requests
-    from radarr_agent import __main__ as main_mod
-    from radarr_agent.bus import Runtime
-    from radarr_agent.config import RadarrInstance
-    from radarr_agent.findings import Finding
+    from radarr import __main__ as main_mod
+    from radarr.bus import Runtime
+    from radarr.config import RadarrInstance
+    from radarr.findings import Finding
 
     secret_1 = "SECRET_API_KEY_ONE_999"
     secret_2 = "SECRET_API_KEY_TWO_888"
@@ -1523,7 +1523,7 @@ def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
     assert "instances" not in rt_single.diagnosis()
     assert "instance" not in rt_single.snapshot()["openFindings"][0]
 
-    from radarr_agent.notify import Notifier
+    from radarr.notify import Notifier
     monkeypatch.setattr(main_mod, "escalate", lambda r, st, c_, fs: "4-arg ok" if fs else None)
     single_c = cfg(tmp_path)
     single_st = State(single_c.state_path)
@@ -1544,7 +1544,7 @@ def test_multi_instance_cycle_and_runtime_snapshot(tmp_path, monkeypatch):
 def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypatch, caplog):
     import logging
     import sys
-    from radarr_agent import __main__ as main_mod
+    from radarr import __main__ as main_mod
 
     secret_1 = "SECRET_MAIN_API_KEY_111"
     secret_2 = "SECRET_4K_API_KEY_222"
@@ -1578,7 +1578,7 @@ def test_main_once_runs_all_instances_without_logging_secrets(tmp_path, monkeypa
     monkeypatch.delenv("ANNOUNCE_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("AGENT_BUS_TOKEN", raising=False)
     monkeypatch.setattr(main_mod, "Radarr", StubRadarr)
-    monkeypatch.setattr(sys, "argv", ["radarr_agent", "--once"])
+    monkeypatch.setattr(sys, "argv", ["radarr", "--once"])
 
     with caplog.at_level(logging.INFO):
         main_mod.main()

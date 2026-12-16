@@ -71,5 +71,5 @@ def check_list_languages(radarr: Radarr, state: State, cfg: Config, now: datetim
                     "Cancelled its download, deleted it and added an import-list exclusion so it isn't re-added"
                     if not cfg.dry_run else "DRY_RUN is on, so nothing was changed",
                     "This is the first one, to confirm the check works; later removals are only logged."])],
-                author="radarr-agent list languages"))
+                author="radarr list languages"))
     return []

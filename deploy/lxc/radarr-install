@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Installed as /usr/local/sbin/radarr-agent-install in the agent LXC; run by `deploy` via sudo.
-# Promotes /home/deploy/staging into /opt/radarr-agent, restarts the service, and rolls
+# Installed as /usr/local/sbin/radarr-install in the agent LXC; run by `deploy` via sudo.
+# Promotes /home/deploy/staging into /opt/radarr, restarts the service, and rolls
 # back to the previous release if the service doesn't stay up.
 set -euo pipefail
 
 STAGE=/home/deploy/staging
-ROOT=/opt/radarr-agent
-UNIT=/etc/systemd/system/radarr-agent.service
+ROOT=/opt/radarr
+UNIT=/etc/systemd/system/radarr.service
 
-[[ -d "$STAGE/radarr_agent" && -f "$STAGE/requirements.txt" && -f "$STAGE/agent.env" ]] \
+[[ -d "$STAGE/radarr" && -f "$STAGE/requirements.txt" && -f "$STAGE/agent.env" ]] \
   || { echo "staging is incomplete" >&2; exit 1; }
 
 # Config: root-owned, readable by the service account only.
-install -m 640 -o root -g radarr-agent "$STAGE/agent.env" /etc/radarr-agent/agent.env
+install -m 640 -o root -g radarr "$STAGE/agent.env" /etc/radarr/agent.env
 
 # Rebuild the venv only when requirements change.
 req_hash=$(sha256sum "$STAGE/requirements.txt" | cut -d' ' -f1)
@@ -28,7 +28,7 @@ fi
 
 rm -rf "$ROOT/app.new"
 install -d "$ROOT/app.new"
-cp -r "$STAGE/radarr_agent" "$STAGE/requirements.txt" "$ROOT/app.new/"
+cp -r "$STAGE/radarr" "$STAGE/requirements.txt" "$ROOT/app.new/"
 [[ -f "$STAGE/REVISION" ]] && cp "$STAGE/REVISION" "$ROOT/app.new/"
 # Normalise modes: staged files can arrive owner-only; the service account must read them.
 chown -R root:root "$ROOT/app.new"
@@ -44,13 +44,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=radarr-agent
-Group=radarr-agent
-Environment=STATE_PATH=/var/lib/radarr-agent/state.json
-EnvironmentFile=/etc/radarr-agent/agent.env
-WorkingDirectory=/opt/radarr-agent/app
-ExecStart=/opt/radarr-agent/venv/bin/python -m radarr_agent
-StateDirectory=radarr-agent
+User=radarr
+Group=radarr
+Environment=STATE_PATH=/var/lib/radarr/state.json
+EnvironmentFile=/etc/radarr/agent.env
+WorkingDirectory=/opt/radarr/app
+ExecStart=/opt/radarr/venv/bin/python -m radarr
+StateDirectory=radarr
 Restart=on-failure
 RestartSec=30
 NoNewPrivileges=yes
@@ -60,22 +60,22 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable radarr-agent >/dev/null 2>&1
-systemctl restart radarr-agent
+systemctl enable radarr >/dev/null 2>&1
+systemctl restart radarr
 
 # Healthy = still active after 20s (config errors exit immediately; first cycle runs right away).
 sleep 20
-if systemctl is-active --quiet radarr-agent; then
-  echo "radarr-agent running $(cat "$ROOT/app/REVISION" 2>/dev/null || echo '')"
-  journalctl -u radarr-agent -n 15 --no-pager -o cat
+if systemctl is-active --quiet radarr; then
+  echo "radarr running $(cat "$ROOT/app/REVISION" 2>/dev/null || echo '')"
+  journalctl -u radarr -n 15 --no-pager -o cat
   exit 0
 fi
 
-echo "radarr-agent failed to start; rolling back" >&2
-journalctl -u radarr-agent -n 40 --no-pager -o cat >&2
+echo "radarr failed to start; rolling back" >&2
+journalctl -u radarr -n 40 --no-pager -o cat >&2
 if [[ -d "$ROOT/app.prev" ]]; then
   rm -rf "$ROOT/app.failed"; mv "$ROOT/app" "$ROOT/app.failed"; mv "$ROOT/app.prev" "$ROOT/app"
   [[ -d "$ROOT/venv.prev" ]] && { rm -rf "$ROOT/venv"; mv "$ROOT/venv.prev" "$ROOT/venv"; }
-  systemctl restart radarr-agent
+  systemctl restart radarr
 fi
 exit 1

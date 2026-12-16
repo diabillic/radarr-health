@@ -1,8 +1,8 @@
-# radarr-health-agent
+# radarr-health
 
 A small service that watches one or more Radarr instances (SABnzbd + Trakt lists), fixes the routine
 breakages itself, and hands anything unusual to an LLM (via OpenCode Go) for a diagnosis that
-lands in your notifications. It's the movie counterpart of sonarr-health-agent and works the same
+lands in your notifications. It's the movie counterpart of sonarr-health and works the same
 way. It runs as a Docker container, deployed by GitHub Actions from a self-hosted runner.
 
 ## What it does each cycle
@@ -95,7 +95,7 @@ Every push to `main` runs the tests. The deploy job then sends the build context
 a Docker host. There, the root-owned `agent-deploy` builds the image and replaces the container,
 and rolls back if the new one doesn't stay up. Each build pulls the newest base image and runs
 `apt-get full-upgrade`, so every deployed image is fully patched. State lives in the
-`radarr-agent-data` volume.
+`radarr-data` volume.
 
 | Variable | Expected value |
 |---|---|
@@ -103,7 +103,7 @@ and rolls back if the new one doesn't stay up. Each build pulls the newest base 
 | `PRIORITY` | `high` (default) or `low`. Picks the deploying runner (`[self-hosted, proxmox]` or `[self-hosted, low-priority]`) and sets the container label `homelab.priority`. |
 | `BUS_HOST_PORT` | Optional. Host port for the agent bus when several agents share a host. The container still listens on `AGENT_BUS_PORT`. |
 
-To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile-agent repository. It
+To prepare a Docker host, run `deploy/docker-host.sh` from the dockerfile repository. It
 installs `agent-deploy`, creates the `deploy` user, allows only the given runners in, and turns
 on unattended security upgrades. The LXC deployment below (`deploy/provision.sh`) still works as
 an alternative.
@@ -111,9 +111,9 @@ an alternative.
 ### LXC deployment (alternative)
 
 ```
- GitHub ──push──▶ runner LXC (gh-runner) ──ssh deploy@──▶ agent LXC (radarr-agent) ──▶ Radarr API
-                  self-hosted, labels               systemd: radarr-agent.service
-                  proxmox,lan                       /opt/radarr-agent, /etc/radarr-agent/agent.env
+ GitHub ──push──▶ runner LXC (gh-runner) ──ssh deploy@──▶ agent LXC (radarr) ──▶ Radarr API
+                  self-hosted, labels               systemd: radarr.service
+                  proxmox,lan                       /opt/radarr, /etc/radarr/agent.env
 ```
 
 Both LXCs are unprivileged Debian on the Proxmox host, using DHCP (add reservations for
@@ -121,7 +121,7 @@ their MACs).
 
 **Every push to `main`:** tests run on a GitHub-hosted runner, then (once you've set up your own
 runner and `AGENT_HOST`) the deploy job renders `agent.env` from repo variables + secrets, rsyncs
-code to `deploy@AGENT_HOST:staging/`, and runs `sudo radarr-agent-install`. That root-owned
+code to `deploy@AGENT_HOST:staging/`, and runs `sudo radarr-install`. That root-owned
 installer (the only thing `deploy` may sudo) rebuilds the venv if `requirements.txt` changed,
 swaps in the new code, writes the systemd unit, restarts, and **rolls back to the previous
 release** if the service isn't up after 20s. Pull requests run tests only.
@@ -140,7 +140,7 @@ runner for your repository, generates the runner's deploy key and authorises it 
 pins the agent's SSH host key on the runner, and sets the `AGENT_HOST` repo variable. The target
 repository is detected from the clone (`gh repo view`); set `GH_REPO=owner/name` to override.
 
-`deploy/lxc/radarr-agent-install` is installed root-owned at bootstrap and deliberately **not**
+`deploy/lxc/radarr-install` is installed root-owned at bootstrap and deliberately **not**
 updated by CI deploys. After changing it, re-run `deploy/provision.sh`.
 
 ### Self-hosted runners and public repositories
@@ -188,11 +188,11 @@ Changing a variable or secret takes effect on the next deploy: re-run the workfl
 ### Operating
 
 ```bash
-docker logs -f radarr-agent                                   # live log, on the Docker host
-docker exec radarr-agent cat /opt/radarr-agent/app/REVISION   # deployed commit
+docker logs -f radarr                                   # live log, on the Docker host
+docker exec radarr cat /opt/radarr/app/REVISION   # deployed commit
 ```
 
-State (stall timers, cooldowns, notification dedupe) is `/var/lib/radarr-agent/state.json`
+State (stall timers, cooldowns, notification dedupe) is `/var/lib/radarr/state.json`
 (with `state-<slug>.json` alongside it for each additional instance in `RADARR_INSTANCES`);
 deleting a state file just restarts its timers.
 
@@ -200,9 +200,9 @@ Uptime Kuma: nothing to set up here. The Proxmox janitor's monitor sync gives ev
 a "Docker Container" monitor within one sync of its first deploy, with the same settings as the
 other agents.
 
-The container has a Docker health check (`python -m radarr_agent.health`): it turns `unhealthy` when a
+The container has a Docker health check (`python -m radarr.health`): it turns `unhealthy` when a
 check cycle is more than 15 minutes overdue (`INTERVAL_MINUTES` plus 15) or the agent bus stops
-answering `/health`. `docker inspect --format '{{json .State.Health}}' radarr-agent` shows why.
+answering `/health`. `docker inspect --format '{{json .State.Health}}' radarr` shows why.
 
 ## Agent bus (MCP for an assistant such as Hermes Agent)
 
@@ -222,7 +222,7 @@ destructive tools never run unapproved. `APPROVAL_MODE` picks who asks you:
   give the assistant the code and it calls `confirm_action(action_id, code)`, which runs exactly
   the stored call. Codes expire in 15 minutes, work once, and three wrong codes cancel.
 - **`client`** (buttons in your assistant): the Hermes plugin `homelab-approvals` (its source lives in the
-  sonarr-health-agent repository, `integrations/hermes/homelab-approvals`) shows
+  sonarr-health repository, `integrations/hermes/homelab-approvals`) shows
   **Allow / Deny** buttons before every destructive agent tool, and the agent trusts that. Each
   action is announced to `APPROVAL_NOTIFY_URLS` **before** it runs (if the announcement fails, it
   doesn't run) and its result after, so you see everything that runs. Trade-off: if your assistant
@@ -231,7 +231,7 @@ destructive tools never run unapproved. `APPROVAL_MODE` picks who asks you:
 
 Without `APPROVAL_NOTIFY_URLS`, actions are refused in both modes.
 
-One plugin serves every agent: install it from the sonarr-health-agent repository, then add this
+One plugin serves every agent: install it from the sonarr-health repository, then add this
 agent's MCP server name (e.g. `radarr`) to `AGENT_BUS_SERVERS` in `~/.hermes/.env` and restart the
 gateway. It gates the MCP servers named there, reads which tools are destructive from the agents'
 annotations, and asks for every tool if it can't.
@@ -265,5 +265,5 @@ mcp_servers:
 ```bash
 pip install -r requirements.txt pytest
 pytest -q
-python -m radarr_agent --once   # with RADARR_URL / RADARR_API_KEY / STATE_PATH exported
+python -m radarr --once   # with RADARR_URL / RADARR_API_KEY / STATE_PATH exported
 ```

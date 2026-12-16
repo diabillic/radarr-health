@@ -1,4 +1,4 @@
-"""Entry point: python -m radarr_agent [--once]"""
+"""Entry point: python -m radarr [--once]"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from .queue import check_queue
 from .radarr import Radarr, RadarrError
 from .state import State
 
-log = logging.getLogger("radarr_agent")
+log = logging.getLogger("radarr")
 
 CYCLE_GRACE = 15 * 60  # longest a cycle (checks plus an LLM diagnosis) should take
 
@@ -359,7 +359,7 @@ def main() -> None:
     reporter = Outbox(cfg.notify_urls).send  # one-off notices (the first list-language removal)
     health.reset()
     if cfg.bus_token and cfg.bus_port and not args.once:
-        serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, bus_tools(cfg, runtime), "radarr-agent", approvals)
+        serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, bus_tools(cfg, runtime), "radarr", approvals)
         health.endpoint("agent bus", f"http://127.0.0.1:{cfg.bus_port}/health")
     if cfg.announce_webhook_url and not args.once:
         # Each announcer gets its own client: the main loop's sessions aren't shared across threads.
