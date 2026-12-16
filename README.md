@@ -10,6 +10,7 @@ way. It runs as a Docker container, deployed by GitHub Actions from a self-hoste
 | Problem | Detection | Fix |
 |---|---|---|
 | Trakt list auth broken | Token `expires` in the past, or list named in the `ImportListStatusCheck` health warning **and** the provider test fails | Back-date `expires` (PUT with `forceSave=true`), run `ImportListSync` for that list so Radarr renews via its stored refresh token, verify with the provider test. If the refresh token is dead, notify with the one-click re-auth path. Retries at most every `TRAKT_RETRY_HOURS`. |
+| Orphaned download | Finished download with no movie in the queue **and** no manual-import candidate matching a library movie (e.g. the movie was deleted after the grab), for `ORPHAN_MINUTES` (60) | Remove from SABnzbd (files deleted), no blocklist, no re-search. More than `MAX_ORPHANS_PER_CYCLE` (3) at once: remove nothing, escalate |
 | Import blocked, clean files available | `trackedDownloadState=importBlocked`; manual-import candidates have a matched movie and no rejections (e.g. "matched to movie by ID") | `ManualImport` command for those files (samples etc. left behind) |
 | Import blocked, release is useless | Every candidate permanently rejected as not-an-upgrade / sample / already imported | Remove from SABnzbd + blocklist, no re-search |
 | Import blocked, anything else | Unknown rejection, no files visible (path mapping) | Escalate |

@@ -83,7 +83,7 @@ def trakt_list(expires, access="at", refresh="rt"):
 
 def q(id_, dl, **kw):
     rec = {"id": id_, "downloadId": dl, "title": f"Show {dl}", "status": "downloading",
-           "trackedDownloadState": "downloading", "sizeleft": 1000}
+           "trackedDownloadState": "downloading", "sizeleft": 1000, "movieId": 1}
     rec.update(kw)
     return rec
 
@@ -229,6 +229,92 @@ def test_import_pending_nudged_then_escalated(tmp_path):
     assert check_queue(s, st, c, [], NOW + timedelta(minutes=60)) == []
     [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=91))
     assert f.escalate
+
+
+def orphan(id_, dl, **kw):
+    """A finished download whose movie is no longer in Radarr (as the API returns it: movieId and movie both null)."""
+    return q(id_, dl, status="completed", trackedDownloadState="importBlocked", sizeleft=0, movieId=None, movie=None,
+             statusMessages=[{"title": "x", "messages": ["Movie title mismatch, automatic import is not possible."]}], **kw)
+
+
+def unmatched(*dls):
+    """Manual-import candidates that Radarr can't map to any movie in the library."""
+    return {dl: [{"path": f"/d/{dl}.mkv", "movie": None,
+                  "rejections": [{"reason": "Unable to identify correct movie using release name", "type": "permanent"}]}]
+            for dl in dls}
+
+
+REMOVE_ONLY = {"remove_from_client": True, "blocklist": False, "skip_redownload": True}
+
+
+def test_orphan_removed_after_grace_without_blocklist(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeRadarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    assert check_queue(s, st, c, [], NOW) == []
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=59)) == []
+    assert s.calls == []
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.resolved and not f.escalate and "not in Radarr" in f.summary
+    assert s.calls == [("remove", 1, REMOVE_ONLY)]
+
+
+def test_no_movie_in_queue_but_files_match_a_library_movie_is_imported(tmp_path):
+    c = cfg(tmp_path)
+    cand = {"path": "/d/x.mkv", "movie": {"id": 9}, "rejections": []}
+    s = FakeRadarr(queue=[orphan(1, "a")], candidates={"a": [cand]})
+    [f] = check_queue(s, State(c.state_path), c, [], NOW + timedelta(minutes=61))
+    assert f.resolved and "manual import" in f.summary
+    assert not any(call[0] == "remove" for call in s.calls)
+
+
+def test_downloading_item_without_movie_is_not_removed_as_orphan(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = FakeRadarr(queue=[q(1, "a", movieId=None, movie=None, sizeleft=500)])
+    for minutes in (0, 30, 61):
+        s._queue[0]["sizeleft"] -= 100  # still making progress
+        assert check_queue(s, st, c, [], NOW + timedelta(minutes=minutes)) == []
+    assert s.calls == []
+
+
+def test_many_orphans_escalate_instead_of_removing(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    dls = [f"d{i}" for i in range(4)]
+    s = FakeRadarr(queue=[orphan(i, d) for i, d in enumerate(dls)], candidates=unmatched(*dls))
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.escalate and not f.resolved and "4" in f.summary
+    assert s.calls == []
+
+
+def test_three_orphans_are_still_removed(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    dls = [f"d{i}" for i in range(3)]
+    s = FakeRadarr(queue=[orphan(i, d) for i, d in enumerate(dls)], candidates=unmatched(*dls))
+    check_queue(s, st, c, [], NOW)
+    fs = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert len(fs) == 3 and all(f.resolved for f in fs) and len(s.calls) == 3
+
+
+def test_orphan_dry_run_reports_only(tmp_path):
+    c = cfg(tmp_path, dry_run=True)
+    st = State(c.state_path)
+    s = FakeRadarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.summary.startswith("[dry run]") and s.calls == []
+
+
+def test_orphan_grace_restarts_if_download_leaves_and_returns(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    check_queue(FakeRadarr(queue=[orphan(1, "a")], candidates=unmatched("a")), st, c, [], NOW)
+    check_queue(FakeRadarr(queue=[]), st, c, [], NOW + timedelta(minutes=30))
+    s = FakeRadarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
+    assert check_queue(s, st, c, [], NOW + timedelta(minutes=61)) == [] and s.calls == []
 
 
 def test_state_pruned_when_download_leaves_queue(tmp_path):

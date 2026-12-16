@@ -128,6 +128,8 @@ class Config:
     stall_minutes: int = 60
     failed_pending_minutes: int = 30
     import_pending_minutes: int = 30
+    orphan_minutes: int = 60
+    max_orphans_per_cycle: int = 3
     mass_stall_threshold: int = 3
     remove_rejected: bool = True
 
@@ -223,6 +225,8 @@ class Config:
             stall_minutes=_int("STALL_MINUTES", 60),
             failed_pending_minutes=_int("FAILED_PENDING_MINUTES", 30),
             import_pending_minutes=_int("IMPORT_PENDING_MINUTES", 30),
+            orphan_minutes=_int("ORPHAN_MINUTES", 60),
+            max_orphans_per_cycle=_int("MAX_ORPHANS_PER_CYCLE", 3),
             mass_stall_threshold=_int("MASS_STALL_THRESHOLD", 3),
             remove_rejected=_bool("REMOVE_REJECTED", True),
             trakt_retry_hours=_int("TRAKT_RETRY_HOURS", 6),

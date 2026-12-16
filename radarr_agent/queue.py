@@ -1,4 +1,4 @@
-"""Queue remediation: blocked imports, stuck failures, stalled downloads.
+"""Queue remediation: orphaned downloads, blocked imports, stuck failures, stalled downloads.
 
 Queue records are grouped by downloadId, so a download listed more than once (e.g. a
 collection pack mapped to several movies) is acted on once.
@@ -55,9 +55,14 @@ class QueueChecker:
 
         findings: list[Finding] = []
         stalled: list[tuple[str, dict]] = []
+        orphans: list[tuple[str, dict]] = []
         for dl_id, recs in groups.items():
             rec = recs[0]
             tstate = rec.get("trackedDownloadState")
+            if not any(r.get("movieId") for r in recs) and self._unmatched(dl_id):
+                orphans.append((dl_id, rec))
+                continue
+            self.state["first_seen"].pop(f"dl:{dl_id}|orphan", None)
             if tstate == "importBlocked":
                 findings.append(self._blocked(dl_id, rec))
             elif tstate in ("importPending", "importing"):
@@ -73,8 +78,43 @@ class QueueChecker:
             elif rec.get("status") == "downloadClientUnavailable":
                 pass  # reported via health (DownloadClientStatusCheck)
 
+        findings.extend(self._handle_orphans(orphans))
         findings.extend(self._handle_stalled(stalled))
         return findings
+
+    # --- orphaned downloads (movie no longer in Radarr) ---
+
+    def _unmatched(self, dl_id: str) -> bool:
+        """True when the download has finished files and none of them maps to a movie in the library.
+
+        A queue item can lack a movie just because its release name didn't match; manual import still
+        maps those, so they are handled (imported) as usual. Unfinished downloads have no candidates.
+        """
+        candidates = self.radarr.manual_import_candidates(dl_id)
+        return bool(candidates) and not any(c.get("movie") for c in candidates)
+
+    def _handle_orphans(self, orphans: list[tuple[str, dict]]) -> list[Finding]:
+        due = [
+            (dl_id, rec) for dl_id, rec in orphans
+            if (self.now - self.state.first_seen(f"dl:{dl_id}|orphan", self.now)) / 60 >= self.cfg.orphan_minutes
+        ]
+        if not due:
+            return []
+        if len(due) > self.cfg.max_orphans_per_cycle:
+            # Many at once suggests Radarr's library or its mapping is broken, not real orphans.
+            return [Finding(
+                "queue:mass-orphan",
+                f"{len(due)} download(s) have had no movie in Radarr for {self.cfg.orphan_minutes}+ min. "
+                "That many at once looks like a Radarr problem, so nothing was removed.",
+                severity="error",
+                escalate=True,
+                details={"titles": [r.get("title") for _, r in due][:20]},
+            )]
+        return [
+            self._remove(dl_id, rec, blocklist=False, redownload=False,
+                         why=f"its movie is not in Radarr (orphaned for {self.cfg.orphan_minutes}+ min)")
+            for dl_id, rec in due
+        ]
 
     # --- import blocked ---
 
