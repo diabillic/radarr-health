@@ -57,13 +57,17 @@ With `ANNOUNCE_WEBHOOK_URL` set, the agent posts Radarr's activity to a Discord 
 Radarr's history every `ANNOUNCE_SECONDS` (60) on its own thread, so posts are at most a minute late,
 and nothing in Radarr needs configuring.
 
-- **One message per download.** It's posted on grab ("Grabbed", yellow), then edited as the download
-  moves on:
-  - "New movie available" (green) when it imports.
-  - "Movie upgraded" (blue) when it replaced a file, with old → new quality.
-  - "Download failed" (red) when it fails, with the reason.
-- **New movies** get a "New movie added" post (purple) once the movie has a file: one added from a
-  list with no file yet is announced when the file lands.
+- **One message per download, with the status in the title,** so a Discord notification says what
+  happened:
+  - "New release grabbed: …" or "Upgrade grabbed: …" (yellow). It's an upgrade when the movie already has a file, and the post shows
+    old → new quality.
+  - "Imported: …" (green) when it imports.
+  - "Upgrade imported: …" (blue) when it replaced a file, with old → new quality.
+  - "Download failed: …" (red) when it fails, with the reason.
+- **An outcome is a new message,** and the grab's is deleted: Discord notifies on a new message but not on
+  an edit. So a download notifies twice, and the channel still shows it once.
+- **New movies** get a "New movie added" post (purple) once the movie has a file, unless its download was
+  just announced: that's for movies whose files were already on disk.
 - **What a post shows:** Size and Quality, then the file's media info (Audio: languages, codec and
   channels; Subtitles: languages), then Studio, Runtime and the overview, the poster and the fanart. A
   grab shows the audio languages parsed from the release; the rest of the media info is added when the
@@ -82,7 +86,8 @@ and nothing in Radarr needs configuring.
     Discord's reason.
 - **Its state** lives in `announce.json` beside `state.json` (with `announce-<slug>.json` for each
   additional instance in `RADARR_INSTANCES`). When an instance includes the optional `announce_tag`
-  field (e.g. `4K`), its `#announce` embed headers are prefixed with `[4K]`.
+  field (e.g. `4K`), its `#announce` posts carry `[4K]` in the
+  header and the title ("Imported: [4K] …").
 
 To set it up:
 1. Create a webhook in the channel (Channel settings → Integrations → Webhooks).
