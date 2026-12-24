@@ -243,7 +243,7 @@ def test_detects_list_movie_skips_manual_and_language_removed(tmp_path):
     assert mgr.check_instance(cfg.instances[0], client, state, T0 + timedelta(minutes=10)) == 1
     assert len(chat.posted) == 1
     pid, msg_id, embed, controls = chat.posted[0]
-    assert embed["title"] == "List Hit (2026)"
+    assert embed["title"] == "Added by list: List Hit (2026)"
     assert embed["url"] == "https://radarr.example/movie/list-hit-2026"
     assert embed["author"]["name"] == "Radarr · Added by import list"
     assert any(f["name"] == "Import list" and f["value"] == "Trakt Popular" for f in embed["fields"])
@@ -586,6 +586,14 @@ def test_concurrent_click_rejected_while_in_flight(tmp_path):
     assert sum(1 for c in client.calls if c[0] == "delete_movie") == 1
 
 
+def test_card_title_says_added_by_list():
+    from radarr.list_review import render_embed
+
+    assert render_embed({"title": "Dune", "year": 2026})["title"] == "Added by list: Dune (2026)"
+    long = render_embed({"title": "x" * 300, "year": 2026})["title"]
+    assert long.startswith("Added by list: x") and len(long) == 256
+
+
 def test_embed_sanitizes_urls_and_truncates_overview():
     from radarr.list_review import render_embed
 
@@ -753,7 +761,7 @@ def test_run_cycle_invokes_list_review_after_languages(tmp_path):
     client._list_movies = [{"tmdbId": 1010, "lists": [1]}, {"tmdbId": 1011, "lists": [1]}]
 
     run_cycle(cfg, client, state, notifier, instance=cfg.instances[0], list_review=mgr)
-    assert [embed["title"] for _, _, embed, _ in chat.posted] == ["English Film (2026)"]
+    assert [embed["title"] for _, _, embed, _ in chat.posted] == ["Added by list: English Film (2026)"]
 
 
 def test_main_once_does_not_start_list_review_bot_and_never_logs_token(tmp_path, monkeypatch, caplog):
