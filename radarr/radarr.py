@@ -187,6 +187,14 @@ class Radarr:
         """What the import lists hold now (Radarr's cache), each with the ids of the lists it's on."""
         return self._req("GET", "/importlist/movie", params={"includeRecommendations": "false"}) or []
 
+    def monitor_movie(self, movie_id: int) -> None:
+        movie_id = _require_int_id(movie_id, "movie_id")
+        self._req("GET", f"/movie/{movie_id}")  # the editor answers a missing movie with a vague 500
+        self._req("PUT", "/movie/editor", json={"movieIds": [movie_id], "monitored": True})
+
+    def search_movie(self, movie_id: int) -> None:
+        self.command("MoviesSearch", movieIds=[_require_int_id(movie_id, "movie_id")])
+
     def delete_movie(self, movie_id: int, *, delete_files: bool, add_exclusion: bool) -> None:
         movie_id = _require_int_id(movie_id, "movie_id")
         self._req("DELETE", f"/movie/{movie_id}", params={

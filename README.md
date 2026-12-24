@@ -99,9 +99,10 @@ To set it up:
 
 When `DISCORD_BOT_TOKEN` and `LIST_REVIEW_CHANNEL_ID` are set, the agent posts an interactive card to Discord whenever an import list adds a new movie (after `LIST_LANGUAGES` filtering):
 
-- **Add:** keeps the movie in Radarr and clears the buttons.
+- **List settings:** in **Settings → Import Lists**, set **Monitor** to `None` and turn off **Search on Add** on each list. Radarr otherwise downloads the movie before you've seen the card.
+- **Add:** sets the movie to monitored and starts an automatic search. If Radarr can't be reached, the card keeps its buttons so you can try again.
 - **Remove:** cancels any active queue download for the movie, deletes the movie and its files, and adds an import-list exclusion (`addImportExclusion=true`) so the list won't re-add it.
-- **Safety & persistence:** First run baselines existing movies without posting; more than 15 new list additions in one cycle sends one summary warning instead of flooding the channel; button clicks require `DISCORD_ALLOWED_USERS` (fail-closed when empty) and honour `DRY_RUN=true`. State lives in `list-review.json` beside `state.json` and keeps buttons active across restarts for 14 days.
+- **Safety & persistence:** First run baselines existing movies without posting; more than 15 new list additions in one cycle sends one summary warning instead of flooding the channel; button clicks require `DISCORD_ALLOWED_USERS` (fail-closed when empty) and honour `DRY_RUN=true`. State lives in `list-review.json` beside `state.json` and keeps buttons active across restarts for 14 days. A movie you never act on stays in Radarr unmonitored.
 - The bot uses `Intents.none()` and only responds to `radarr_list:*` component IDs, so it can safely share a Discord bot token with other agents. It needs View Channel, Send Messages, and Embed Links in `LIST_REVIEW_CHANNEL_ID`.
 
 ## Deployment

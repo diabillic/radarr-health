@@ -121,6 +121,8 @@ class FakeRadarrListClient:
         self.queue_rm_err = queue_rm_err
         self.calls = []
         self.delete_hook = None
+        self.monitor_err = None
+        self.search_err = None
 
     def library(self):
         return list(self._movies)
@@ -145,6 +147,16 @@ class FakeRadarrListClient:
             self.delete_hook()
         if self.delete_err is not None:
             raise self.delete_err
+
+    def monitor_movie(self, item_id):
+        self.calls.append(("monitor_movie", item_id))
+        if self.monitor_err is not None:
+            raise self.monitor_err
+
+    def search_movie(self, item_id):
+        self.calls.append(("search_movie", item_id))
+        if self.search_err is not None:
+            raise self.search_err
 
     def add_import_list_exclusion(self, tmdb_id, title, year):
         self.calls.append(("add_import_list_exclusion", tmdb_id, title, year))
@@ -324,12 +336,12 @@ def test_delivery_retry_and_alert_after_three_failures_then_recovery(tmp_path):
     assert len(alerts) == 2 and alerts[1].level == "ok"
 
 
-def test_add_button_marks_kept_clears_buttons_and_is_idempotent(tmp_path):
+def test_add_button_monitors_searches_and_clears_buttons(tmp_path):
     from radarr.list_review import ListReviewManager
 
     cfg = _make_cfg(tmp_path)
     chat = FakeChat()
-    mgr = ListReviewManager(cfg, chat=chat, clock=lambda: T0.timestamp())
+    mgr = ListReviewManager(cfg, chat=chat, client_factory=lambda u, k: client, clock=lambda: T0.timestamp())
     state = State(cfg.state_path)
     client = FakeRadarrListClient(lists=[{"id": 1, "name": "Trakt"}])
     mgr.check_instance(cfg.instances[0], client, state, T0)
@@ -339,12 +351,74 @@ def test_add_button_marks_kept_clears_buttons_and_is_idempotent(tmp_path):
 
     pid, msg_id, _, _ = chat.posted[0]
     ans = mgr.click("add", pid, ALLOWED_USER, "Bill")
-    assert "Kept Keep Me (2026)" in ans
+    assert "Added Keep Me (2026)" in ans
     embed, controls = chat.messages[msg_id]
     assert embed["color"] == 0x2ECC71
-    assert any(f["name"] == "Status" and "Kept by Bill" in f["value"] for f in embed["fields"])
+    assert any(f["name"] == "Status" and "Added by Bill" in f["value"] for f in embed["fields"])
     assert controls == []
     assert mgr.click("add", pid, ALLOWED_USER, "Bill").startswith("Already done:")
+    assert client.calls == [("monitor_movie", 2), ("search_movie", 2)]
+
+
+def _pending_card(tmp_path, client, **cfg_kw):
+    from radarr.list_review import ListReviewManager
+
+    cfg = _make_cfg(tmp_path, **cfg_kw)
+    chat = FakeChat()
+    mgr = ListReviewManager(cfg, chat=chat, client_factory=lambda u, k: client, clock=lambda: T0.timestamp())
+    state = State(cfg.state_path)
+    mgr.check_instance(cfg.instances[0], client, state, T0)
+    client._movies = [_movie(2, 200, title="Pick Me", added=T0 + timedelta(minutes=5))]
+    client._list_movies = [{"tmdbId": 200, "lists": [1]}]
+    mgr.check_instance(cfg.instances[0], client, state, T0 + timedelta(minutes=10))
+    pid, msg_id, _, _ = chat.posted[0]
+    return mgr, chat, pid, msg_id
+
+
+def test_monitor_and_search_requests():
+    client = Radarr("http://radarr:7878", "key")
+    client.session.request = MagicMock(return_value=MagicMock(status_code=200, content=b""))
+    client.monitor_movie(12)
+    client.search_movie(12)
+    base = "http://radarr:7878/api/v3"
+    assert [(c.args, c.kwargs.get("json")) for c in client.session.request.call_args_list] == [
+        (("GET", f"{base}/movie/12"), None),
+        (("PUT", f"{base}/movie/editor"), {"movieIds": [12], "monitored": True}),
+        (("POST", f"{base}/command"), {"name": "MoviesSearch", "movieIds": [12]}),
+    ]
+    with pytest.raises(ValueError):
+        client.monitor_movie(0)
+    with pytest.raises(ValueError):
+        client.search_movie(0)
+
+
+@pytest.mark.parametrize("step", ["monitor_err", "search_err"])
+def test_add_keeps_card_pending_on_error_then_retries(tmp_path, step):
+    client = FakeRadarrListClient(lists=[{"id": 1, "name": "Trakt"}])
+    mgr, chat, pid, msg_id = _pending_card(tmp_path, client)
+    setattr(client, step, RadarrError("POST /x -> 500: boom"))
+    assert "try again" in mgr.click("add", pid, ALLOWED_USER, "Bill").lower()
+    assert len(chat.messages[msg_id][1]) == 2
+    setattr(client, step, None)
+    assert "Added Pick Me (2026)" in mgr.click("add", pid, ALLOWED_USER, "Bill")
+    assert chat.messages[msg_id][1] == []
+
+
+def test_add_says_so_when_item_is_gone_and_never_searches(tmp_path):
+    client = FakeRadarrListClient(lists=[{"id": 1, "name": "Trakt"}])
+    mgr, chat, pid, msg_id = _pending_card(tmp_path, client)
+    client.monitor_err = RadarrError("GET /movie/2 -> 404: NotFound")
+    assert "no longer in Radarr" in mgr.click("add", pid, ALLOWED_USER, "Bill")
+    assert client.calls == [("monitor_movie", 2)]
+    assert len(chat.messages[msg_id][1]) == 2
+
+
+def test_add_under_dry_run_changes_nothing(tmp_path):
+    client = FakeRadarrListClient(lists=[{"id": 1, "name": "Trakt"}])
+    mgr, chat, pid, msg_id = _pending_card(tmp_path, client, dry_run=True)
+    assert "[dry run]" in mgr.click("add", pid, ALLOWED_USER, "Bill")
+    assert client.calls == []
+    assert len(chat.messages[msg_id][1]) == 2
 
 
 def test_remove_button_cancels_queue_deletes_with_exclusion_and_clears_buttons(tmp_path):
@@ -553,8 +627,8 @@ def test_state_survives_restart_and_prunes_after_14_days(tmp_path):
     pid = chat.posted[0][0]
 
     # Restart with a fresh manager pointing at the same list-review.json
-    mgr2 = ListReviewManager(cfg, chat=chat, clock=lambda: now[0])
-    assert "Kept Persistent (2026)" in mgr2.click("add", pid, ALLOWED_USER, "Bill")
+    mgr2 = ListReviewManager(cfg, chat=chat, client_factory=lambda u, k: client, clock=lambda: now[0])
+    assert "Added Persistent (2026)" in mgr2.click("add", pid, ALLOWED_USER, "Bill")
 
     # Advance past 14 days and run a check -> pruned
     now[0] = T0.timestamp() + KEEP_POSTS + 10
