@@ -11,7 +11,7 @@ from datetime import datetime
 
 from .config import Config
 from .findings import Finding
-from .radarr import Radarr
+from .radarr import Radarr, RadarrError
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -59,11 +59,15 @@ class QueueChecker:
         for dl_id, recs in groups.items():
             rec = recs[0]
             tstate = rec.get("trackedDownloadState")
-            if not any(r.get("movieId") for r in recs) and self._unmatched(dl_id):
+            files = [] if any(r.get("movieId") for r in recs) else self._unmatched(dl_id)
+            grabs = [g for g in self.radarr.grabs(dl_id) if (g.get("movie") or {}).get("id")] if files else []
+            if files and not grabs:
                 orphans.append((dl_id, rec))
                 continue
             self.state["first_seen"].pop(f"dl:{dl_id}|orphan", None)
-            if tstate == "importBlocked":
+            if files and tstate in ("importBlocked", "importPending"):
+                findings.append(self._lost_match(dl_id, rec, files, grabs))
+            elif tstate == "importBlocked":
                 findings.append(self._blocked(dl_id, rec))
             elif tstate in ("importPending", "importing"):
                 f = self._pending(dl_id, rec, tstate)
@@ -84,14 +88,37 @@ class QueueChecker:
 
     # --- orphaned downloads (movie no longer in Radarr) ---
 
-    def _unmatched(self, dl_id: str) -> bool:
-        """True when the download has finished files and none of them maps to a movie in the library.
+    def _unmatched(self, dl_id: str) -> list[dict]:
+        """The download's finished files, if none of them maps to a movie in the library; else none.
 
         A queue item can lack a movie just because its release name didn't match; manual import still
         maps those, so they are handled (imported) as usual. Unfinished downloads have no candidates.
         """
         candidates = self.radarr.manual_import_candidates(dl_id)
-        return bool(candidates) and not any(c.get("movie") for c in candidates)
+        return [] if any(c.get("movie") for c in candidates) else candidates
+
+    def _lost_match(self, dl_id: str, rec: dict, files: list[dict], grabs: list[dict]) -> Finding:
+        """A download whose movie is in the library, though Radarr no longer matches it by name: a grab under
+        another title is matched by ID until a movie refresh drops that. Import it as what it was grabbed for
+        when that's plain (one file, one movie), else ask. Never remove it as an orphan."""
+        movie = grabs[0]["movie"]
+        if len(files) == 1 and len({g["movie"]["id"] for g in grabs}) == 1:
+            file = {**files[0], "movie": movie}
+            try:
+                verdict = self.radarr.recheck_import(_import_file(file, dl_id))
+            except RadarrError as exc:
+                log.warning("Couldn't recheck '%s': %s", rec.get("title", dl_id), exc)
+            else:
+                if verdict:  # no verdict isn't a yes
+                    return self._blocked(dl_id, rec, [{**file, "rejections": verdict.get("rejections") or []}])
+        return Finding(
+            f"dl:{dl_id}",
+            f"'{rec.get('title', dl_id)}' was grabbed for '{movie.get('title')}', which is in Radarr, but Radarr no longer "
+            f"matches it and its {len(files)} file(s) need importing by hand. Nothing was removed.",
+            escalate=True,
+            details={"downloadId": dl_id, "queueId": rec["id"], "movieId": movie["id"], "messages": _messages(rec),
+                     "files": [c.get("relativePath") or c.get("path") for c in files[:20]]},
+        )
 
     def _handle_orphans(self, orphans: list[tuple[str, dict]]) -> list[Finding]:
         due = [
@@ -118,7 +145,7 @@ class QueueChecker:
 
     # --- import blocked ---
 
-    def _blocked(self, dl_id: str, rec: dict) -> Finding:
+    def _blocked(self, dl_id: str, rec: dict, candidates: list[dict] | None = None) -> Finding:
         title = rec.get("title", dl_id)
         key = f"dl:{dl_id}"
         msgs = _messages(rec)
@@ -129,7 +156,8 @@ class QueueChecker:
                 escalate=True, details={"downloadId": dl_id, "queueId": rec["id"], "messages": msgs},
             )
 
-        candidates = self.radarr.manual_import_candidates(dl_id)
+        if candidates is None:
+            candidates = self.radarr.manual_import_candidates(dl_id)
         if not candidates:
             return Finding(
                 key,

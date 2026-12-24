@@ -22,9 +22,21 @@ class FakeRadarr:
         self.renew_ok = renew_ok
         self.test_ok = test_ok
         self.calls = []
+        self.grabbed = {}  # download id -> its grab records
+        self.rechecked = []  # files re-evaluated against a named title
+        self.recheck = {"rejections": []}
 
     def queue(self):
         return self._queue
+
+    def grabs(self, dl_id):
+        return self.grabbed.get(dl_id, [])
+
+    def recheck_import(self, file):
+        self.rechecked.append(file)
+        if isinstance(self.recheck, Exception):
+            raise self.recheck
+        return copy.deepcopy(self.recheck)
 
     def import_lists(self):
         return list(self._lists.values())
@@ -315,6 +327,101 @@ def test_orphan_grace_restarts_if_download_leaves_and_returns(tmp_path):
     check_queue(FakeRadarr(queue=[]), st, c, [], NOW + timedelta(minutes=30))
     s = FakeRadarr(queue=[orphan(1, "a")], candidates=unmatched("a"))
     assert check_queue(s, st, c, [], NOW + timedelta(minutes=61)) == [] and s.calls == []
+
+
+def grab(movie=6843):
+    return {"eventType": "grabbed", "movieId": movie, "movie": {"id": movie, "title": "Known Movie"}}
+
+
+def lost(*grabs, files=1):
+    """A finished download Radarr no longer matches by name (a foreign title, say), with what it was grabbed for."""
+    s = FakeRadarr(queue=[orphan(1, "a")], candidates={"a": [dict(unmatched("a")["a"][0], path=f"/d/{i}.mkv") for i in range(files)]})
+    s.grabbed = {"a": list(grabs)}
+    return s
+
+
+def test_download_grabbed_for_a_library_movie_is_imported_not_removed(tmp_path):
+    c = cfg(tmp_path)
+    s = lost(grab())
+    [f] = check_queue(s, State(c.state_path), c, [], NOW)  # no need to wait out the orphan hour
+    assert f.resolved and "manual import" in f.summary
+    [(name, [file])] = s.calls
+    assert name == "manual_import" and (file["movieId"], file["path"], file["downloadId"]) == (6843, "/d/0.mkv", "a")
+    [asked] = s.rechecked  # Radarr judged the file against that movie first
+    assert (asked["movieId"], asked["downloadId"]) == (6843, "a")
+
+
+def test_lost_match_radarr_rejects_is_handled_like_any_other(tmp_path):
+    c = cfg(tmp_path)
+    s = lost(grab())
+    s.recheck = {"rejections": [{"reason": "Not enough free space", "type": "permanent"}]}
+    [f] = check_queue(s, State(c.state_path), c, [], NOW)
+    assert f.escalate and "Not enough free space" in f.summary and s.calls == []
+
+
+@pytest.mark.parametrize("files,movies", [(2, 1), (1, 2)])
+def test_lost_match_that_isnt_one_file_for_one_movie_alerts_and_keeps_it(tmp_path, files, movies):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(*[grab(i) for i in range(1, movies + 1)], files=files)
+    for minutes in (0, 61, 300):
+        [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=minutes))
+        assert f.escalate and "Known Movie" in f.summary and s.calls == []
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_lost_match_that_cant_be_rechecked_alerts_and_keeps_it(tmp_path, broken):
+    from radarr.radarr import RadarrError
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(grab())
+    s.recheck = RadarrError("POST /manualimport -> 500") if broken else {}  # no verdict isn't a yes
+    for minutes in (0, 61):
+        [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=minutes))
+        assert f.escalate and s.calls == []
+
+
+def test_lost_match_still_there_after_the_import_alerts_and_keeps_it(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost(grab())
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert f.escalate and "still import-blocked" in f.summary and [call[0] for call in s.calls] == ["manual_import"]
+
+
+def test_lost_match_being_imported_is_left_alone(tmp_path):
+    c = cfg(tmp_path)
+    s = lost(grab())
+    s._queue[0]["trackedDownloadState"] = "importing"
+    assert check_queue(s, State(c.state_path), c, [], NOW) == [] and s.calls == []
+
+
+def test_grab_of_a_movie_since_deleted_is_still_an_orphan(tmp_path):
+    c = cfg(tmp_path)
+    st = State(c.state_path)
+    s = lost({"eventType": "grabbed", "movieId": 5, "movie": None})
+    check_queue(s, st, c, [], NOW)
+    [f] = check_queue(s, st, c, [], NOW + timedelta(minutes=61))
+    assert "not in Radarr" in f.summary and s.calls == [("remove", 1, REMOVE_ONLY)]
+
+
+def test_grabs_keeps_only_this_downloads_grabs():
+    from radarr.radarr import Radarr
+    s = Radarr("http://radarr:7878", "k")
+    asked = []
+
+    def req(method, path, **kw):
+        asked.append((method, path, kw["params"]))
+        return {"records": [{"eventType": "grabbed", "downloadId": "A", "movieId": 1},
+                            {"eventType": "downloadFailed", "downloadId": "a", "movieId": 1},
+                            {"eventType": "grabbed", "downloadId": "other", "movieId": 2}]}
+
+    s._req = req
+    assert [r["movieId"] for r in s.grabs("a")] == [1]
+    assert asked[0][:2] == ("GET", "/history") and asked[0][2]["downloadId"] == "a"
+    s._req = lambda method, path, **kw: [{"path": "/d/0.mkv", "rejections": []}] if kw["json"] == [{"id": 1, "path": "/d/0.mkv"}] else None
+    assert s.recheck_import({"path": "/d/0.mkv"}) == {"path": "/d/0.mkv", "rejections": []}
 
 
 def test_state_pruned_when_download_leaves_queue(tmp_path):
