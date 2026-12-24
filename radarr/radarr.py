@@ -82,6 +82,11 @@ class Radarr:
         """One movie file, with its media info (codecs, audio and subtitle languages)."""
         return self._req("GET", f"/moviefile/{int(file_id)}") or {}
 
+    def quality_ranks(self) -> dict[str, int]:
+        """Each quality's place in the app's own order, worst first."""
+        found = self._req("GET", "/qualitydefinition") or []
+        return {d["quality"]["name"]: int(d["weight"]) for d in found}
+
     def library(self) -> list[dict]:
         """Every movie."""
         return self._req("GET", "/movie") or []

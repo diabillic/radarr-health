@@ -1042,6 +1042,15 @@ def test_history_page_and_library_requests():
     assert asked[1][:2] == ("GET", "http://radarr:7878/api/v3/movie")
 
 
+def test_quality_ranks_are_the_apps_order(monkeypatch):
+    from radarr.radarr import Radarr
+
+    client = Radarr("http://radarr:1", "k")
+    found = [{"quality": {"name": "CAM"}, "weight": 3}, {"quality": {"name": "HDTV-1080p"}, "weight": 17}]
+    monkeypatch.setattr(client, "_req", lambda method, path, **kw: {("GET", "/qualitydefinition"): found}[method, path])
+    assert client.quality_ranks() == {"CAM": 3, "HDTV-1080p": 17}
+
+
 HOOK = "https://discord.com/api/webhooks/" + "1/t"  # split so secret scanners don't flag it
 ANNOUNCE_SETTINGS = ("ANNOUNCE_WEBHOOK_URL", "ANNOUNCE_SECONDS", "ANNOUNCE_MAX_AGE_HOURS", "ANNOUNCE_NAME")
 
@@ -1762,4 +1771,3 @@ def test_public_scan_splits_pipe_and_semicolon_canaries(monkeypatch):
     assert "otherkey1234567890" in vals
     assert "Radarr" not in vals
     assert "4K" not in vals
-
