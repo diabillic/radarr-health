@@ -66,7 +66,8 @@ and nothing in Radarr needs configuring.
   - "Upgrade imported: …" (blue) when it replaced a file, with old → new quality.
   - "Download failed: …" (red) when it fails, with the reason.
 - **An outcome is a new message,** and the grab's is deleted: Discord notifies on a new message but not on
-  an edit. So a download notifies twice, and the channel still shows it once.
+  an edit. So a download notifies twice, and the channel still shows it once. One that's over before the agent
+  reads its grab notifies only once, with the outcome.
 - **New movies** get a "New movie added" post (purple) once the movie has a file, unless its download was
   just announced: that's for movies whose files were already on disk.
 - **What a post shows:** Size and Quality, then the file's media info (Audio: languages, codec and
